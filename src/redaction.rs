@@ -226,19 +226,20 @@ fn is_private_key_pem_label(label: &str) -> bool {
         })
 }
 
-fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
-    if index > 0 {
-        let prev = input.as_bytes().get(index.saturating_sub(1)).copied()?;
-        if prev.is_ascii_alphanumeric() {
-            return None;
-        }
-    }
-    let tail = input.get(index..)?;
+#[derive(Clone, Copy)]
+struct AuthSchemePrefix {
+    token_start: usize,
+    quote: Option<QuoteStyle>,
+}
+
+fn parse_auth_scheme_prefix(tail: &str) -> Option<AuthSchemePrefix> {
     for scheme in ["bearer", "basic"] {
         if tail.len() <= scheme.len() {
             continue;
         }
-        let head = tail.get(..scheme.len())?;
+        let Some(head) = tail.get(..scheme.len()) else {
+            continue;
+        };
         if !head.eq_ignore_ascii_case(scheme) {
             continue;
         }
@@ -266,22 +267,83 @@ fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
             }
             _ => None,
         };
-        let token_tail = tail.get(token_start..)?;
-        if token_tail.starts_with(REDACTED_MARKER) {
-            return None;
-        }
-        let token_len = match quote {
-            Some(style) => take_quoted_value_len(token_tail, style),
-            None => token_tail
-                .bytes()
-                .take_while(|&byte| is_token_byte(byte))
-                .count(),
-        };
-        if token_len >= 6 {
-            return Some((token_start, token_start.saturating_add(token_len)));
-        }
+        return Some(AuthSchemePrefix { token_start, quote });
     }
     None
+}
+
+fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
+    if index > 0 {
+        let prev = input.as_bytes().get(index.saturating_sub(1)).copied()?;
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    let tail = input.get(index..)?;
+    let parsed = parse_auth_scheme_prefix(tail)?;
+    let token_tail = tail.get(parsed.token_start..)?;
+    if token_tail.starts_with(REDACTED_MARKER) {
+        return None;
+    }
+    let token_len = match parsed.quote {
+        Some(style) => take_quoted_value_len(token_tail, style),
+        None => token_tail
+            .bytes()
+            .take_while(|&byte| is_token_byte(byte))
+            .count(),
+    };
+    if token_len >= 6 {
+        Some((
+            parsed.token_start,
+            parsed.token_start.saturating_add(token_len),
+        ))
+    } else {
+        None
+    }
+}
+
+fn take_sensitive_auth_scheme_value_len(val_tail: &str) -> Option<usize> {
+    let parsed = parse_auth_scheme_prefix(val_tail)?;
+    let token_tail = val_tail.get(parsed.token_start..)?;
+    if token_tail.starts_with(REDACTED_MARKER) {
+        let after_marker = token_tail.get(REDACTED_MARKER.len()..).unwrap_or_default();
+        let extra_len = match parsed.quote {
+            Some(style) => take_quoted_value_len(after_marker, style),
+            None => take_unquoted_assignment_len(after_marker),
+        };
+        let end = parsed
+            .token_start
+            .saturating_add(REDACTED_MARKER.len())
+            .saturating_add(extra_len);
+        return Some(match parsed.quote {
+            Some(style) => consume_closing_quote(val_tail, end, style),
+            None => end,
+        });
+    }
+    let token_len = match parsed.quote {
+        Some(style) => take_quoted_value_len(token_tail, style),
+        None => take_unquoted_assignment_len(token_tail),
+    };
+    if token_len >= 4 {
+        let end = parsed.token_start.saturating_add(token_len);
+        Some(match parsed.quote {
+            Some(style) => consume_closing_quote(val_tail, end, style),
+            None => end,
+        })
+    } else {
+        None
+    }
+}
+
+fn consume_closing_quote(text: &str, end: usize, style: QuoteStyle) -> usize {
+    let suffix = text.get(end..).unwrap_or_default();
+    match style {
+        QuoteStyle::EscapedDouble if suffix.starts_with("\\\"") => end.saturating_add(2),
+        QuoteStyle::Single(quote_byte) if suffix.as_bytes().first() == Some(&quote_byte) => {
+            end.saturating_add(1)
+        }
+        _ => end,
+    }
 }
 
 fn match_known_token_prefix(input: &str, index: usize) -> Option<usize> {
@@ -461,7 +523,9 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
                 if after_quote.len() < key.len() {
                     continue;
                 }
-                let candidate = after_quote.get(..key.len())?;
+                let Some(candidate) = after_quote.get(..key.len()) else {
+                    continue;
+                };
                 if !candidate.eq_ignore_ascii_case(key) {
                     continue;
                 }
@@ -519,7 +583,8 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
     let val_len = match val_quote {
         Some(style) => take_quoted_value_len(val_tail, style),
         None if is_auth_header => take_auth_header_value_len(val_tail),
-        None => take_unquoted_assignment_len(val_tail),
+        None => take_sensitive_auth_scheme_value_len(val_tail)
+            .unwrap_or_else(|| take_unquoted_assignment_len(val_tail)),
     };
     if val_len >= 4 {
         Some((val_start, val_start.saturating_add(val_len)))
@@ -535,7 +600,9 @@ fn match_sensitive_key_suffix(raw_key: &str) -> Option<&'static str> {
             continue;
         }
         let prefix_len = raw_key.len().saturating_sub(key.len());
-        let suffix = raw_key.get(prefix_len..)?;
+        let Some(suffix) = raw_key.get(prefix_len..) else {
+            continue;
+        };
         if !suffix.eq_ignore_ascii_case(key) {
             continue;
         }

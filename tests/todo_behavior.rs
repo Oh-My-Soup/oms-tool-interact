@@ -1094,3 +1094,268 @@ async fn todo_atomically_rolls_back_next_seq_blocks_completed_parent_mutations_a
         );
     }
 }
+
+#[tokio::test]
+async fn todo_redacts_multibyte_utf8_assignments_and_non_authorization_bearer_basic_credentials() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let tool = TodoTool::with_confined_dir(temp.path()).unwrap();
+    let session = SessionId::new(612);
+
+    let output = tool
+        .execute(
+            make_invocation(
+                session,
+                json!({
+                    "op": "add",
+                    "id": "scrub-creds",
+                    "title": "Verify token=secret — done and OPENAI_API_KEY=secret1234 — ok",
+                    "group": "password=pässword1234",
+                    "notes": "X-Auth-Token: Bearer fake_bearer_token_12345\ntoken=Basic ZmFrZTpzZWNyZXQ=",
+                    "status": "blocked",
+                    "blocked_reason": "Waiting on api_key=fake_key_12 — ok"
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    let Some(ContentBlock::Text { text }) = output.content_blocks.first() else {
+        panic!("expected text content block");
+    };
+    let details_json = serde_json::to_string(&output.details_json).unwrap();
+    let hud_json = serde_json::to_string(&tool.hud_snapshot(session).unwrap()).unwrap();
+    let on_disk =
+        std::fs::read_to_string(temp.path().join(session_todo_file_name(session))).unwrap();
+
+    for forbidden in [
+        "token=secret",
+        "secret1234",
+        "pässword1234",
+        "fake_bearer_token_12345",
+        "ZmFrZTpzZWNyZXQ=",
+        "fake_key_12",
+    ] {
+        assert!(!text.contains(forbidden), "output text leaked {forbidden}");
+        assert!(
+            !details_json.contains(forbidden),
+            "details JSON leaked {forbidden}"
+        );
+        assert!(!hud_json.contains(forbidden), "HUD JSON leaked {forbidden}");
+        assert!(
+            !on_disk.contains(forbidden),
+            "persisted file leaked {forbidden}"
+        );
+    }
+    assert!(text.contains(REDACTED_MARKER));
+    assert!(on_disk.contains(REDACTED_MARKER));
+}
+
+#[tokio::test]
+async fn todo_rejects_ansi_osc_and_bidi_only_blank_fields_and_sanitizes_tool_output_text() {
+    let tool = TodoTool::in_memory();
+    let session = SessionId::new(613);
+
+    // ANSI/OSC/bidi-only blank fields must be rejected on add without mutating state.
+    for blank_control in [
+        "\x1b[31m   \x1b[0m",
+        "\x1b]0;spoofed title\x07   ",
+        "\u{202E}\u{2066}\t\n\u{2069}",
+    ] {
+        let title_err = tool
+            .execute_input(
+                session,
+                TodoInput::Add {
+                    id: None,
+                    title: blank_control.to_owned(),
+                    parent_id: None,
+                    group: None,
+                    notes: None,
+                    status: None,
+                    blocked_reason: None,
+                },
+            )
+            .expect_err("control-only blank title must fail closed");
+        assert!(matches!(
+            title_err,
+            InteractError::InvalidInput {
+                field: "todo.title",
+                ..
+            }
+        ));
+
+        let group_err = tool
+            .execute_input(
+                session,
+                TodoInput::Add {
+                    id: None,
+                    title: "Valid task".to_owned(),
+                    parent_id: None,
+                    group: Some(blank_control.to_owned()),
+                    notes: None,
+                    status: None,
+                    blocked_reason: None,
+                },
+            )
+            .expect_err("control-only blank group must fail closed");
+        assert!(matches!(
+            group_err,
+            InteractError::InvalidInput {
+                field: "todo.group",
+                ..
+            }
+        ));
+
+        let blocked_err = tool
+            .execute_input(
+                session,
+                TodoInput::Add {
+                    id: None,
+                    title: "Valid blocked task".to_owned(),
+                    parent_id: None,
+                    group: None,
+                    notes: None,
+                    status: Some(TodoStatus::Blocked),
+                    blocked_reason: Some(blank_control.to_owned()),
+                },
+            )
+            .expect_err("control-only blank blocked_reason must fail closed");
+        assert!(matches!(
+            blocked_err,
+            InteractError::InvalidInput {
+                field: "todo.blocked_reason",
+                ..
+            }
+        ));
+    }
+
+    let empty_state = tool.load_state(session).unwrap();
+    assert_eq!(empty_state.revision, 0);
+    assert_eq!(empty_state.next_seq, 1);
+    assert_eq!(empty_state.items.len(), 0);
+
+    // Add a valid task containing printable text plus ANSI/OSC/bidi sequences and newlines.
+    let add_out = tool
+        .execute(
+            make_invocation(
+                session,
+                json!({
+                    "op": "add",
+                    "id": "sanitized-task",
+                    "title": "Build \x1b[31mUI\x1b[0m\u{202E}\nlayer",
+                    "group": "Phase\x1b]0;window\x07\tB",
+                    "status": "blocked",
+                    "blocked_reason": "Need\x1b[33m\u{2066}\nreview\x1b[0m"
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    let list_out = tool
+        .execute(
+            make_invocation(session, json!({ "op": "list" })),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    for output in [add_out, list_out] {
+        let Some(ContentBlock::Text { text }) = output.content_blocks.first() else {
+            panic!("expected text content block");
+        };
+        assert!(!text.contains('\x1b'), "output leaked ESC: {text:?}");
+        assert!(!text.contains('\x07'), "output leaked BEL: {text:?}");
+        assert!(!text.contains('\u{202E}'), "output leaked RLO: {text:?}");
+        assert!(!text.contains('\u{2066}'), "output leaked LRI: {text:?}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "embedded newlines must not split item row: {text:?}"
+        );
+        assert_eq!(
+            lines[1],
+            "[!] (sanitized-task) Build UI layer [Phase B] (blocked: Need review)"
+        );
+    }
+
+    // Updating an existing task with ANSI/bidi-only blank fields also fails closed.
+    let update_title_err = tool
+        .execute_input(
+            session,
+            TodoInput::Update {
+                id: TodoItemId::new("sanitized-task").unwrap(),
+                title: Some("\x1b[31m  \x1b[0m".to_owned()),
+                status: None,
+                parent_id: FieldUpdate::Unchanged,
+                group: FieldUpdate::Unchanged,
+                notes: FieldUpdate::Unchanged,
+                blocked_reason: FieldUpdate::Unchanged,
+            },
+        )
+        .expect_err("control-only blank title update must fail closed");
+    assert!(matches!(
+        update_title_err,
+        InteractError::InvalidInput {
+            field: "todo.title",
+            ..
+        }
+    ));
+
+    let update_group_err = tool
+        .execute_input(
+            session,
+            TodoInput::Update {
+                id: TodoItemId::new("sanitized-task").unwrap(),
+                title: None,
+                status: None,
+                parent_id: FieldUpdate::Unchanged,
+                group: FieldUpdate::Set("\u{202E}   ".to_owned()),
+                notes: FieldUpdate::Unchanged,
+                blocked_reason: FieldUpdate::Unchanged,
+            },
+        )
+        .expect_err("control-only blank group update must fail closed");
+    assert!(matches!(
+        update_group_err,
+        InteractError::InvalidInput {
+            field: "todo.group",
+            ..
+        }
+    ));
+
+    let update_reason_err = tool
+        .execute_input(
+            session,
+            TodoInput::Update {
+                id: TodoItemId::new("sanitized-task").unwrap(),
+                title: None,
+                status: None,
+                parent_id: FieldUpdate::Unchanged,
+                group: FieldUpdate::Unchanged,
+                notes: FieldUpdate::Unchanged,
+                blocked_reason: FieldUpdate::Set("\x1b]0;hidden\x07\t".to_owned()),
+            },
+        )
+        .expect_err("control-only blank blocked_reason update must fail closed");
+    assert!(matches!(
+        update_reason_err,
+        InteractError::InvalidInput {
+            field: "todo.blocked_reason",
+            ..
+        }
+    ));
+
+    // Direct TodoListState::validate rejects control-only blank persisted records.
+    let mut forged = tool.load_state(session).unwrap();
+    forged.items[0].title = "\x1b[31m   \x1b[0m".to_owned();
+    assert!(matches!(
+        forged.validate(),
+        Err(InteractError::InvalidInput {
+            field: "todo.title",
+            ..
+        })
+    ));
+}

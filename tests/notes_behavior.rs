@@ -698,3 +698,57 @@ async fn notes_enforces_granted_capabilities_and_invocation_capabilities_validat
         Err(SdkError::CapabilityDenied(_))
     ));
 }
+
+#[tokio::test]
+async fn notes_redacts_multibyte_utf8_assignments_and_non_authorization_bearer_basic_credentials() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let tool = NotesTool::with_confined_dir(temp.path()).unwrap();
+    let session = SessionId::new(119);
+
+    let output = tool
+        .execute(
+            make_invocation(
+                NOTES_TOOL_ID,
+                session,
+                json!({
+                    "op": "add",
+                    "id": "auth-debug",
+                    "body": "token=secret — done\npassword=pässword1234\nX-Auth-Token: Bearer fake_bearer_token_12345\ntoken=Basic ZmFrZTpzZWNyZXQ=",
+                    "pinned": true
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    let details_json = serde_json::to_string(&output.details_json).unwrap();
+    let markdown = tool
+        .render_compaction_markdown(session)
+        .await
+        .unwrap()
+        .expect("note markdown must exist");
+    let raw_file =
+        std::fs::read_to_string(temp.path().join(session_notes_file_name(session))).unwrap();
+
+    for forbidden in [
+        "token=secret",
+        "pässword1234",
+        "fake_bearer_token_12345",
+        "ZmFrZTpzZWNyZXQ=",
+    ] {
+        assert!(
+            !details_json.contains(forbidden),
+            "details JSON leaked {forbidden}"
+        );
+        assert!(!markdown.contains(forbidden), "markdown leaked {forbidden}");
+        assert!(
+            !raw_file.contains(forbidden),
+            "persisted notes file leaked {forbidden}"
+        );
+    }
+    assert!(markdown.contains("token=[REDACTED] — done"));
+    assert!(markdown.contains("password=[REDACTED]"));
+    assert!(markdown.contains("X-Auth-Token: [REDACTED]"));
+    assert!(markdown.contains("token=[REDACTED]"));
+}

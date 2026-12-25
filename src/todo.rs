@@ -40,7 +40,7 @@ pub use self::{
 use crate::{
     authorize_session_capabilities,
     error::InteractError,
-    redaction::{TextRedactor, truncate_utf8_bytes},
+    redaction::{TextRedactor, sanitize_single_line, truncate_utf8_bytes},
 };
 
 /// Canonical OMS tool identifier for [`TodoTool`].
@@ -607,19 +607,20 @@ fn format_todo_output_text(
             .copied()
             .unwrap_or_else(|| usize::from(item.parent_id.is_some()));
         let indent = "  ".repeat(depth);
-        let group_tag = item
-            .group
-            .as_deref()
-            .map_or_else(String::new, |group| format!(" [{group}]"));
+        let title = sanitize_single_line(&item.title);
+        let group_tag = item.group.as_deref().map_or_else(String::new, |group| {
+            format!(" [{}]", sanitize_single_line(group))
+        });
         let blocked_tag = item
             .blocked_reason
             .as_deref()
-            .map_or_else(String::new, |reason| format!(" (blocked: {reason})"));
+            .map_or_else(String::new, |reason| {
+                format!(" (blocked: {})", sanitize_single_line(reason))
+            });
         lines.push(format!(
-            "{indent}{} ({}) {}{group_tag}{blocked_tag}",
+            "{indent}{} ({}) {title}{group_tag}{blocked_tag}",
             item.status.marker(),
-            item.id,
-            item.title
+            item.id
         ));
     }
     lines.join("\n")

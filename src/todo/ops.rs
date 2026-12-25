@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use oms_sdk::sanitize_terminal_text;
+
 use crate::{
     error::InteractError,
     redaction::{REDACTED_MARKER, TextRedactor, truncate_utf8_bytes},
@@ -665,13 +667,14 @@ fn validate_non_blank_bounded(
     text: &str,
     max_bytes: usize,
 ) -> Result<(), InteractError> {
-    if text.trim().is_empty() {
+    validate_optional_bounded(field, text, max_bytes)?;
+    if sanitize_terminal_text(text).trim().is_empty() {
         return Err(InteractError::InvalidInput {
             field,
             reason: "must not be empty or whitespace-only".to_owned(),
         });
     }
-    validate_optional_bounded(field, text, max_bytes)
+    Ok(())
 }
 
 fn validate_optional_bounded(
@@ -771,7 +774,7 @@ fn disambiguate_todo_id(base: &TodoItemId, used_ids: &BTreeSet<TodoItemId>) -> T
 fn redact_required_text(raw: &str, max_bytes: usize, redactor: &TextRedactor) -> String {
     let redacted = redactor.redact(raw.trim());
     let bounded = truncate_utf8_bytes(&redacted, max_bytes);
-    if bounded.trim().is_empty() {
+    if sanitize_terminal_text(&bounded).trim().is_empty() {
         REDACTED_MARKER.to_owned()
     } else {
         bounded
