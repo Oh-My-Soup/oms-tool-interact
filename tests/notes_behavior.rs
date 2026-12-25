@@ -108,7 +108,7 @@ async fn notes_lifecycle_bridges_to_session_note_with_pinned_first_ordering() {
     assert_eq!(details.pinned_count, 1);
     assert_eq!(details.max_notes, MAX_SESSION_NOTES);
 
-    // Verify exact pinned-first ordering (`pinned DESC, created_at_ms ASC, id ASC`) and direct
+    // Verify exact pinned-first ordering (`pinned DESC, created_at_unix_ms ASC, id ASC`) and direct
     // compatibility with `oms_contracts::SessionNote`.
     let ids: Vec<&str> = details
         .notes
@@ -868,7 +868,7 @@ async fn notes_rejects_control_only_bodies_and_bidi_or_c1_note_ids_fail_closed()
             "notes": [{
                 "id": "tampered-\u{009B}31m",
                 "body": "Valid body",
-                "created_at_ms": 1,
+                "created_at_unix_ms": 1,
                 "pinned": false
             }]
         }))

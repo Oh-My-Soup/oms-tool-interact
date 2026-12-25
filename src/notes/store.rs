@@ -66,13 +66,13 @@ pub trait SessionNotesBackend: Send + Sync {
 
 /// Sort [`SessionNote`] entries deterministically: pinned first, then oldest first, then by ID.
 ///
-/// Mirrors `SqliteSessionStore::list_session_notes` (`pinned DESC, created_at_ms ASC, note_id ASC`).
+/// Mirrors `SqliteSessionStore::list_session_notes` (`pinned DESC, created_at_unix_ms ASC, note_id ASC`).
 pub fn sort_session_notes(notes: &mut [SessionNote]) {
     notes.sort_by(|left, right| {
         right
             .pinned
             .cmp(&left.pinned)
-            .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+            .then_with(|| left.created_at_unix_ms.cmp(&right.created_at_unix_ms))
             .then_with(|| left.id.as_str().cmp(right.id.as_str()))
     });
 }

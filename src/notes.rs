@@ -344,7 +344,7 @@ impl NotesTool {
         Ok(SessionNote::new(
             safe_id,
             safe_body,
-            note.created_at_ms,
+            note.created_at_unix_ms,
             note.pinned,
         )?)
     }
