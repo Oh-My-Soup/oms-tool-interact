@@ -78,6 +78,10 @@ impl TodoItemId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn redacted_fallback() -> Self {
+        Self("REDACTED".to_owned())
+    }
 }
 
 impl AsRef<str> for TodoItemId {

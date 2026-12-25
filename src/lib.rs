@@ -46,7 +46,9 @@ pub use notes::{
     notes_input_schema_json, render_session_notes_markdown, session_notes_file_name,
     sort_session_notes,
 };
-use oms_contracts::{ContractSlot, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass};
+use oms_contracts::{
+    CapabilitySpec, ContractSlot, SessionId, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
+};
 use oms_sdk::{RpcToolServer, SdkError, Tool, ToolExecutionContext, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use redaction::{
@@ -65,6 +67,48 @@ pub use todo::{
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-interact";
+
+/// Enforce non-empty `invocation.granted_capabilities` against session-scoped `SessionRead` /
+/// `SessionAppend` grants (`RFC-0001 R13`, `CS-34`).
+pub(crate) fn authorize_session_capabilities(
+    tool_id: &str,
+    session_id: SessionId,
+    granted: &[CapabilitySpec],
+    require_append: bool,
+) -> Result<(), SdkError> {
+    if granted.is_empty() {
+        return Ok(());
+    }
+    let has_read = granted.iter().any(|cap| {
+        matches!(
+            cap,
+            CapabilitySpec::SessionRead { session_scope }
+                if session_scope.is_none() || *session_scope == Some(session_id)
+        )
+    });
+    if !has_read {
+        return Err(SdkError::CapabilityDenied(format!(
+            "{tool_id} operation for session {} requires SessionRead capability",
+            session_id.as_u64()
+        )));
+    }
+    if require_append {
+        let has_append = granted.iter().any(|cap| {
+            matches!(
+                cap,
+                CapabilitySpec::SessionAppend { session_scope }
+                    if session_scope.is_none() || *session_scope == Some(session_id)
+            )
+        });
+        if !has_append {
+            return Err(SdkError::CapabilityDenied(format!(
+                "mutating {tool_id} operation for session {} requires SessionAppend capability",
+                session_id.as_u64()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Canonical OMS publisher identifier advertised in `oms-module.toml`.
 pub const PUBLISHER_ID: &str = "oms-dev";

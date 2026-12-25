@@ -12,7 +12,7 @@ Opt-in interactive `ask` structured forms, per-session `todo` task checklists, a
 
 ### `todo` (`TodoTool`)
 - **Per-Session Structured Checklist**: Supports `add`, `update`, `complete`, `remove`, `list`, and `clear` operations scoped by `oms_contracts::SessionId`.
-- **Parent/Child Hierarchy & Status Transitions**: Enforces acyclic parent/child relationships with bounded nesting depth, optional group/phase labels, and strict status transition rules across `Pending`, `InProgress`, `Completed`, and `Blocked` (for example, `Blocked` tasks must be unblocked before completion, and parents with open children require explicit `cascade_complete` or child completion first).
+- **Parent/Child Hierarchy & Status Transitions**: Enforces acyclic parent/child relationships with bounded nesting depth, optional group/phase labels, and strict status transition rules across `Pending`, `InProgress`, `Completed`, and `Blocked` (for example, `Blocked` tasks must be unblocked before completion, parents with open children require explicit `cascade` or child completion first, and open/blocked children cannot be attached or reopened under a `Completed` parent).
 - **Atomic Persistence & `TodoHud` Snapshot**: Ships pure-Rust `InMemoryTodoStore` and `ConfinedFileTodoStore` (backed by `oms-platform-fs-safe::ConfinedRoot::write_file_atomic` with symlink-free confinement and bounded reads) plus deterministic `TodoHudSnapshot` projection (`project_todo_hud`) for TUI `TodoHud` rendering.
 
 ### `notes` (`NotesTool`)

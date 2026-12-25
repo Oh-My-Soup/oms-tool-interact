@@ -202,7 +202,7 @@ impl Tool for AskTool {
     async fn execute(
         &self,
         invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
+        mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
@@ -210,7 +210,17 @@ impl Tool for AskTool {
             ));
         }
         if ctx.earlier_settled.is_settled() == Some(false) {
-            ctx.earlier_settled.wait().await?;
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    return Err(SdkError::Cancelled(
+                        "ask invocation cancelled while waiting for earlier calls to settle".to_owned(),
+                    ));
+                }
+                settled = ctx.earlier_settled.wait() => {
+                    settled?;
+                }
+            }
         }
         if !self.channel.is_interactive() {
             return Err(InteractError::NonInteractiveDenied {

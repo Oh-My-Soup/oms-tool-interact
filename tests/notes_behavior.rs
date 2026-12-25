@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use oms_contracts::{
-    BranchId, ContractError, LogicalCallId, MAX_SESSION_NOTE_BODY_BYTES, MAX_SESSION_NOTES,
-    SessionId, SessionNote, SessionNoteId, ToolInvocation, TurnId,
+    BranchId, CapabilitySpec, ContractError, LogicalCallId, MAX_SESSION_NOTE_BODY_BYTES,
+    MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId, ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter, SdkError,
@@ -477,7 +477,7 @@ fn read_only_list_ops_require_only_session_read_without_exclusive_lock() {
         .unwrap();
     assert_eq!(
         list_notes_caps,
-        vec![oms_contracts::CapabilitySpec::SessionRead {
+        vec![CapabilitySpec::SessionRead {
             session_scope: None
         }]
     );
@@ -496,7 +496,7 @@ fn read_only_list_ops_require_only_session_read_without_exclusive_lock() {
         .unwrap();
     assert_eq!(
         list_todo_caps,
-        vec![oms_contracts::CapabilitySpec::SessionRead {
+        vec![CapabilitySpec::SessionRead {
             session_scope: None
         }]
     );
@@ -509,4 +509,192 @@ fn read_only_list_ops_require_only_session_read_without_exclusive_lock() {
             .invocation_footprint(&json!({ "op": "add" }))
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn notes_pin_remove_and_not_found_match_redacted_ids_without_leaking_secrets() {
+    let secret_id = "sk-test-noteid-0123456789abcdef";
+    let literal_secret_id = "custom-note-secret-id-987654321";
+    let tool =
+        NotesTool::in_memory().with_redactor(TextRedactor::new().with_literal(literal_secret_id));
+    let session = SessionId::new(91);
+
+    // 1. Add note whose ID embeds a secret -> stored under redacted ID.
+    let added = tool
+        .execute(
+            make_invocation(
+                NOTES_TOOL_ID,
+                session,
+                json!({
+                    "op": "add",
+                    "id": format!("env-{secret_id}"),
+                    "body": "Keep deployment settings"
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+    let add_details: NotesToolDetails = serde_json::from_value(added.details_json).unwrap();
+    let stored_id = add_details.affected_id.unwrap();
+    assert_eq!(stored_id.as_str(), "env-[REDACTED]");
+
+    // 2. Pin using the raw ID must match the stored redacted ID and never leak raw ID.
+    let pinned = tool
+        .execute(
+            make_invocation(
+                NOTES_TOOL_ID,
+                session,
+                json!({
+                    "op": "pin",
+                    "id": format!("env-{secret_id}"),
+                    "pinned": true
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+    let pin_details: NotesToolDetails = serde_json::from_value(pinned.details_json).unwrap();
+    assert_eq!(pin_details.affected_id.unwrap().as_str(), "env-[REDACTED]");
+    assert_eq!(pin_details.pinned_count, 1);
+
+    // 3. Remove using the raw ID must match the stored redacted ID and return redacted affected_id.
+    let removed = tool
+        .execute(
+            make_invocation(
+                NOTES_TOOL_ID,
+                session,
+                json!({
+                    "op": "remove",
+                    "id": format!("env-{secret_id}")
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+    let remove_details: NotesToolDetails = serde_json::from_value(removed.details_json).unwrap();
+    assert_eq!(
+        remove_details.affected_id.unwrap().as_str(),
+        "env-[REDACTED]"
+    );
+    assert_eq!(remove_details.note_count, 0);
+
+    // 4. NotFound for List, Pin, and Remove must NEVER leak raw secret IDs.
+    for args in [
+        json!({ "op": "list", "id": literal_secret_id }),
+        json!({ "op": "pin", "id": literal_secret_id }),
+        json!({ "op": "remove", "id": literal_secret_id }),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(NOTES_TOOL_ID, session, args.clone()),
+                make_context(),
+            )
+            .await
+            .expect_err("missing note must fail with NotFound");
+        assert!(matches!(err, SdkError::NotFound(_)));
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains(literal_secret_id),
+            "NotFound leaked raw secret id for {args}: {rendered}"
+        );
+        assert!(rendered.contains(REDACTED_MARKER));
+    }
+}
+
+#[tokio::test]
+async fn notes_enforces_granted_capabilities_and_invocation_capabilities_validation() {
+    let tool = NotesTool::in_memory();
+    let session_a = SessionId::new(111);
+    let session_b = SessionId::new(112);
+
+    // Malformed arguments must be rejected by invocation_capabilities with InvalidArgument.
+    for malformed in [
+        json!({}),
+        json!({ "op": "bogus" }),
+        json!({ "op": "list", "extra": 1 }),
+        json!({ "op": "add", "id": "n1" }),
+        json!("bad"),
+    ] {
+        let err = tool
+            .invocation_capabilities(&malformed)
+            .expect_err("malformed arguments must fail invocation_capabilities");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for {malformed}, got {err:?}"
+        );
+    }
+
+    // Matching session-scoped Read + Append allows Add.
+    let mut add_inv = make_invocation(
+        NOTES_TOOL_ID,
+        session_a,
+        json!({ "op": "add", "id": "note-1", "body": "Authorized note" }),
+    );
+    add_inv.granted_capabilities = vec![
+        CapabilitySpec::SessionRead {
+            session_scope: Some(session_a),
+        },
+        CapabilitySpec::SessionAppend {
+            session_scope: Some(session_a),
+        },
+    ];
+    tool.execute(add_inv, make_context()).await.unwrap();
+
+    // Read-only SessionRead allows List on session_a, denies every mutating op.
+    let mut read_inv = make_invocation(NOTES_TOOL_ID, session_a, json!({ "op": "list" }));
+    read_inv.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: Some(session_a),
+    }];
+    tool.execute(read_inv, make_context()).await.unwrap();
+
+    for mutating_args in [
+        json!({ "op": "add", "id": "note-2", "body": "Denied" }),
+        json!({ "op": "pin", "id": "note-1", "pinned": true }),
+        json!({ "op": "remove", "id": "note-1" }),
+        json!({ "op": "clear" }),
+    ] {
+        let mut denied = make_invocation(NOTES_TOOL_ID, session_a, mutating_args.clone());
+        denied.granted_capabilities = vec![CapabilitySpec::SessionRead {
+            session_scope: None,
+        }];
+        let err = tool
+            .execute(denied, make_context())
+            .await
+            .expect_err("mutating notes op must fail under read-only SessionRead grant");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {mutating_args}, got {err:?}"
+        );
+    }
+
+    // Cross-session access under session_scope-restricted grants fails closed.
+    let mut cross_read = make_invocation(NOTES_TOOL_ID, session_b, json!({ "op": "list" }));
+    cross_read.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: Some(session_a),
+    }];
+    assert!(matches!(
+        tool.execute(cross_read, make_context()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    let mut cross_write = make_invocation(
+        NOTES_TOOL_ID,
+        session_b,
+        json!({ "op": "add", "id": "x", "body": "cross session" }),
+    );
+    cross_write.granted_capabilities = vec![
+        CapabilitySpec::SessionRead {
+            session_scope: Some(session_b),
+        },
+        CapabilitySpec::SessionAppend {
+            session_scope: Some(session_a),
+        },
+    ];
+    assert!(matches!(
+        tool.execute(cross_write, make_context()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
 }

@@ -23,6 +23,7 @@ pub use self::store::{
     SessionNotesBackend, session_notes_file_name, sort_session_notes,
 };
 use crate::{
+    authorize_session_capabilities,
     error::InteractError,
     redaction::{REDACTED_MARKER, TextRedactor, truncate_utf8_bytes},
 };
@@ -217,12 +218,12 @@ impl NotesTool {
                     let safe_target = self.redact_note_id(&target_id)?;
                     let matched: Vec<SessionNote> = notes
                         .into_iter()
-                        .filter(|note| note.id == target_id || note.id == safe_target)
+                        .filter(|note| note.id == safe_target)
                         .collect();
                     if matched.is_empty() {
                         return Err(InteractError::NotFound {
                             entity: "session_note",
-                            id: target_id.to_string(),
+                            id: safe_target.to_string(),
                         });
                     }
                     notes = matched;
@@ -239,22 +240,49 @@ impl NotesTool {
                 ))
             }
             NotesInput::Pin { id, pinned } => {
-                let updated = self.backend.set_pinned(session_id, &id, pinned).await?;
+                let safe_id = self.redact_note_id(&id)?;
+                let updated = match self.backend.set_pinned(session_id, &safe_id, pinned).await {
+                    Ok(note) => note,
+                    Err(InteractError::NotFound { .. }) if safe_id != id => {
+                        match self.backend.set_pinned(session_id, &id, pinned).await {
+                            Ok(note) => note,
+                            Err(InteractError::NotFound { .. }) => {
+                                return Err(InteractError::NotFound {
+                                    entity: "session_note",
+                                    id: safe_id.to_string(),
+                                });
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(InteractError::NotFound { .. }) => {
+                        return Err(InteractError::NotFound {
+                            entity: "session_note",
+                            id: safe_id.to_string(),
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
+                let affected_id = self.redact_note_id(&updated.id)?;
                 let notes = self.list_notes(session_id).await?;
                 Ok(build_notes_details(
                     NotesOp::Pin,
                     session_id,
                     notes,
-                    Some(updated.id),
+                    Some(affected_id),
                     None,
                 ))
             }
             NotesInput::Remove { id } => {
-                let removed = self.backend.remove_note(session_id, &id).await?;
+                let safe_id = self.redact_note_id(&id)?;
+                let mut removed = self.backend.remove_note(session_id, &safe_id).await?;
+                if !removed && safe_id != id {
+                    removed = self.backend.remove_note(session_id, &id).await?;
+                }
                 if !removed {
                     return Err(InteractError::NotFound {
                         entity: "session_note",
-                        id: id.to_string(),
+                        id: safe_id.to_string(),
                     });
                 }
                 let notes = self.list_notes(session_id).await?;
@@ -262,7 +290,7 @@ impl NotesTool {
                     NotesOp::Remove,
                     session_id,
                     notes,
-                    Some(id),
+                    Some(safe_id),
                     None,
                 ))
             }
@@ -341,18 +369,25 @@ impl Tool for NotesTool {
     }
 
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let op = arguments.get("op").and_then(Value::as_str);
-        if op == Some("list") {
-            Ok(vec![CapabilitySpec::SessionRead {
+        let input: NotesInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid notes arguments: {error}"))
+        })?;
+        match input {
+            NotesInput::List { .. } => Ok(vec![CapabilitySpec::SessionRead {
                 session_scope: None,
-            }])
-        } else {
-            Ok(self.descriptor().required_capabilities)
+            }]),
+            NotesInput::Add { .. }
+            | NotesInput::Pin { .. }
+            | NotesInput::Remove { .. }
+            | NotesInput::Clear { .. } => Ok(self.descriptor().required_capabilities),
         }
     }
 
     fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
-        if arguments.get("op").and_then(Value::as_str) == Some("list") {
+        if matches!(
+            serde_json::from_value::<NotesInput>(arguments.clone()),
+            Ok(NotesInput::List { .. })
+        ) {
             None
         } else {
             self.descriptor().conflict_footprint
@@ -377,6 +412,14 @@ impl Tool for NotesTool {
                     reason: error.to_string(),
                 }
             })?;
+
+        let require_append = !matches!(input, NotesInput::List { .. });
+        authorize_session_capabilities(
+            NOTES_TOOL_ID,
+            invocation.session_id,
+            &invocation.granted_capabilities,
+            require_append,
+        )?;
 
         let details = self.execute_input(invocation.session_id, input).await?;
         let summary_text = format_notes_output_text(&details);

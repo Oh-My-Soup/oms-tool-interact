@@ -16,7 +16,10 @@ use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use crate::{
     error::InteractError,
     redaction::TextRedactor,
-    todo::model::{AddTodoItem, TodoItem, TodoItemId, TodoListState, UpdateTodoItem},
+    todo::{
+        model::{AddTodoItem, TodoItem, TodoItemId, TodoListState, UpdateTodoItem},
+        ops::redact_todo_id,
+    },
 };
 
 /// Maximum serialized checklist file size accepted on load (`1 MiB`, `CS-37`).
@@ -267,6 +270,7 @@ fn run_mutation(
     now_ms: u64,
     redactor: &TextRedactor,
 ) -> Result<TodoMutationOutcome, InteractError> {
+    *state = state.redacted(redactor);
     match mutation {
         TodoMutation::Add(add) => state
             .add_item(add, now_ms, redactor)
@@ -274,12 +278,18 @@ fn run_mutation(
         TodoMutation::Update(update) => state
             .update_item(update, now_ms, redactor)
             .map(TodoMutationOutcome::Updated),
-        TodoMutation::Complete { id, cascade } => state
-            .complete_item(&id, cascade, now_ms)
-            .map(TodoMutationOutcome::Completed),
-        TodoMutation::Remove { id, cascade } => state
-            .remove_item(&id, cascade)
-            .map(TodoMutationOutcome::Removed),
+        TodoMutation::Complete { id, cascade } => {
+            let safe_id = redact_todo_id(&id, redactor);
+            state
+                .complete_item(&safe_id, cascade, now_ms)
+                .map(TodoMutationOutcome::Completed)
+        }
+        TodoMutation::Remove { id, cascade } => {
+            let safe_id = redact_todo_id(&id, redactor);
+            state
+                .remove_item(&safe_id, cascade)
+                .map(TodoMutationOutcome::Removed)
+        }
         TodoMutation::Clear => state.clear().map(TodoMutationOutcome::Cleared),
     }
 }

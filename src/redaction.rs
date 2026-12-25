@@ -44,7 +44,8 @@ impl TextRedactor {
     /// Register an exact secret literal (at least [`MIN_REDACTED_LITERAL_BYTES`] bytes) to scrub.
     ///
     /// Ignores values shorter than [`MIN_REDACTED_LITERAL_BYTES`] and caps stored literals at
-    /// [`MAX_REDACTED_LITERALS`] (`CS-37`).
+    /// [`MAX_REDACTED_LITERALS`] (`CS-37`). Stored literals are maintained in longest-first order
+    /// so longer overlapping secrets are never partially leaked.
     pub fn with_literal(mut self, secret: impl Into<String>) -> Self {
         let candidate = secret.into();
         if candidate.len() >= MIN_REDACTED_LITERAL_BYTES
@@ -52,19 +53,56 @@ impl TextRedactor {
             && !self.literals.iter().any(|existing| existing == &candidate)
         {
             self.literals.push(candidate);
+            self.literals
+                .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         }
         self
     }
 
-    /// Redact all registered secret literals and generic secret patterns from `input`.
+    /// Redact all registered secret literals (longest-first with overlapping span merging) and
+    /// generic secret patterns from `input`.
     pub fn redact(&self, input: &str) -> String {
-        let mut current = input.to_owned();
-        for literal in &self.literals {
-            if current.contains(literal.as_str()) {
-                current = current.replace(literal.as_str(), REDACTED_MARKER);
-            }
+        if self.literals.is_empty() {
+            return scrub_generic_secret_patterns(input);
         }
-        scrub_generic_secret_patterns(&current)
+        let mut after_literals = String::with_capacity(input.len());
+        let mut index = 0usize;
+        let mut active_end: Option<usize> = None;
+
+        while index < input.len() {
+            let Some(tail) = input.get(index..) else {
+                break;
+            };
+            // `self.literals` is sorted longest-first, so the first match at `index` is the
+            // longest matching secret starting here.
+            if let Some(matched) = self
+                .literals
+                .iter()
+                .find(|literal| tail.starts_with(literal.as_str()))
+            {
+                let end = index.saturating_add(matched.len());
+                active_end = Some(active_end.map_or(end, |prev| prev.max(end)));
+            }
+            let Some(ch) = tail.chars().next() else {
+                break;
+            };
+            let next_index = index.saturating_add(ch.len_utf8());
+            match active_end {
+                Some(end) => {
+                    if next_index >= end {
+                        after_literals.push_str(REDACTED_MARKER);
+                        active_end = None;
+                    }
+                }
+                None => after_literals.push(ch),
+            }
+            index = next_index;
+        }
+        if active_end.is_some() {
+            after_literals.push_str(REDACTED_MARKER);
+        }
+
+        scrub_generic_secret_patterns(&after_literals)
     }
 }
 
@@ -214,13 +252,17 @@ fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
         }
         let mut token_start = scheme.len().saturating_add(ws_len);
         let quote = match tail.get(token_start..) {
+            Some(slice) if slice.starts_with("\\\"") => {
+                token_start = token_start.saturating_add(2);
+                Some(QuoteStyle::EscapedDouble)
+            }
             Some(slice) if slice.starts_with('"') => {
                 token_start = token_start.saturating_add(1);
-                Some(b'"')
+                Some(QuoteStyle::Single(b'"'))
             }
             Some(slice) if slice.starts_with('\'') => {
                 token_start = token_start.saturating_add(1);
-                Some(b'\'')
+                Some(QuoteStyle::Single(b'\''))
             }
             _ => None,
         };
@@ -229,7 +271,7 @@ fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
             return None;
         }
         let token_len = match quote {
-            Some(quote_byte) => take_quoted_value_len(token_tail, quote_byte),
+            Some(style) => take_quoted_value_len(token_tail, style),
             None => token_tail
                 .bytes()
                 .take_while(|&byte| is_token_byte(byte))
@@ -281,30 +323,61 @@ fn match_known_token_prefix(input: &str, index: usize) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum QuoteStyle {
+    Single(u8),
+    EscapedDouble,
+}
+
+const MAX_QUOTED_KEY_BYTES: usize = 128;
+
 const SENSITIVE_ASSIGNMENT_KEYS: &[&str] = &[
     "aws_secret_access_key",
-    "aws_access_key_id",
-    "aws_session_token",
+    "awssecretaccesskey",
     "proxy-authorization",
+    "aws_access_key_id",
+    "awsaccesskeyid",
+    "aws_session_token",
+    "awssessiontoken",
+    "secret_access_key",
+    "secretaccesskey",
+    "dpop_private_key",
+    "dpop-private-key",
+    "dpopprivatekey",
+    "x-access-token",
+    "x-secret-key",
+    "x-auth-token",
     "authorization",
     "refresh_token",
     "refresh-token",
+    "refreshtoken",
     "client_secret",
     "client-secret",
+    "clientsecret",
     "session_token",
     "session-token",
+    "sessiontoken",
     "access_token",
     "access-token",
+    "accesstoken",
     "bearer_token",
     "bearer-token",
+    "bearertoken",
     "private_key",
     "private-key",
+    "privatekey",
     "secret_key",
     "secret-key",
+    "secretkey",
     "auth_token",
     "auth-token",
+    "authtoken",
     "api_secret",
     "api-secret",
+    "apisecret",
+    "signing_key",
+    "signing-key",
+    "signingkey",
     "x-api-key",
     "password",
     "api_key",
@@ -315,44 +388,71 @@ const SENSITIVE_ASSIGNMENT_KEYS: &[&str] = &[
     "token",
 ];
 
-const MAX_QUOTED_KEY_BYTES: usize = 128;
+const fn is_quoted_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
+}
+
+const fn is_sensitive_prefix_boundary(prev: u8, first: u8, second: Option<u8>) -> bool {
+    !prev.is_ascii_alphanumeric()
+        || ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && first.is_ascii_uppercase())
+        || (prev.is_ascii_uppercase()
+            && first.is_ascii_uppercase()
+            && matches!(second, Some(byte) if byte.is_ascii_lowercase()))
+}
 
 fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize)> {
     let tail = input.get(index..)?;
-    let key_quote = if tail.starts_with('"') {
-        Some(b'"')
+    let key_quote = if tail.starts_with("\\\"") {
+        Some(QuoteStyle::EscapedDouble)
+    } else if tail.starts_with('"') {
+        Some(QuoteStyle::Single(b'"'))
     } else if tail.starts_with('\'') {
-        Some(b'\'')
+        Some(QuoteStyle::Single(b'\''))
     } else {
         None
     };
 
-    let quote_offset = usize::from(key_quote.is_some());
+    let quote_offset = match key_quote {
+        Some(QuoteStyle::EscapedDouble) => 2,
+        Some(QuoteStyle::Single(_)) => 1,
+        None => 0,
+    };
     let after_quote = tail.get(quote_offset..)?;
 
     let (matched_key, mut cursor) =
-        if let Some(quote_byte) = key_quote {
+        if let Some(style) = key_quote {
             let key_len = after_quote
                 .bytes()
                 .take(MAX_QUOTED_KEY_BYTES.saturating_add(1))
-                .take_while(|&byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
-                })
+                .take_while(|&byte| is_quoted_key_byte(byte))
                 .count();
             if key_len == 0 || key_len > MAX_QUOTED_KEY_BYTES {
                 return None;
             }
             let raw_key = after_quote.get(..key_len)?;
             let close_pos = quote_offset.saturating_add(key_len);
-            if tail.as_bytes().get(close_pos).copied() != Some(quote_byte) {
-                return None;
-            }
+            let after_close = match style {
+                QuoteStyle::EscapedDouble => {
+                    if !tail.get(close_pos..)?.starts_with("\\\"") {
+                        return None;
+                    }
+                    close_pos.saturating_add(2)
+                }
+                QuoteStyle::Single(quote_byte) => {
+                    if tail.as_bytes().get(close_pos).copied() != Some(quote_byte) {
+                        return None;
+                    }
+                    close_pos.saturating_add(1)
+                }
+            };
             let matched = match_sensitive_key_suffix(raw_key)?;
-            (matched, close_pos.saturating_add(1))
+            (matched, after_close)
         } else {
+            let first_key_byte = after_quote.as_bytes().first().copied()?;
             if index > 0 {
                 let prev = input.as_bytes().get(index.saturating_sub(1)).copied()?;
-                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                let second = after_quote.as_bytes().get(1).copied();
+                if !is_sensitive_prefix_boundary(prev, first_key_byte, second) {
                     return None;
                 }
             }
@@ -394,14 +494,18 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
         .count();
     cursor = cursor.saturating_add(ws2);
 
-    let val_quote = match tail.as_bytes().get(cursor).copied() {
-        Some(b'"') => {
-            cursor = cursor.saturating_add(1);
-            Some(b'"')
+    let val_quote = match tail.get(cursor..) {
+        Some(slice) if slice.starts_with("\\\"") => {
+            cursor = cursor.saturating_add(2);
+            Some(QuoteStyle::EscapedDouble)
         }
-        Some(b'\'') => {
+        Some(slice) if slice.starts_with('"') => {
             cursor = cursor.saturating_add(1);
-            Some(b'\'')
+            Some(QuoteStyle::Single(b'"'))
+        }
+        Some(slice) if slice.starts_with('\'') => {
+            cursor = cursor.saturating_add(1);
+            Some(QuoteStyle::Single(b'\''))
         }
         _ => None,
     };
@@ -413,18 +517,9 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
 
     let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
     let val_len = match val_quote {
-        Some(quote_byte) => take_quoted_value_len(val_tail, quote_byte),
+        Some(style) => take_quoted_value_len(val_tail, style),
         None if is_auth_header => take_auth_header_value_len(val_tail),
-        None => val_tail
-            .bytes()
-            .take_while(|&byte| {
-                !byte.is_ascii_whitespace()
-                    && !matches!(
-                        byte,
-                        b',' | b';' | b'}' | b']' | b')' | b'"' | b'\'' | b'\\' | b'<' | b'>'
-                    )
-            })
-            .count(),
+        None => take_unquoted_assignment_len(val_tail),
     };
     if val_len >= 4 {
         Some((val_start, val_start.saturating_add(val_len)))
@@ -440,19 +535,18 @@ fn match_sensitive_key_suffix(raw_key: &str) -> Option<&'static str> {
             continue;
         }
         let prefix_len = raw_key.len().saturating_sub(key.len());
-        let Some(suffix) = raw_key.get(prefix_len..) else {
-            continue;
-        };
+        let suffix = raw_key.get(prefix_len..)?;
         if !suffix.eq_ignore_ascii_case(key) {
             continue;
         }
         if prefix_len == 0 {
             return Some(key);
         }
-        if let Some(prev) = raw_bytes.get(prefix_len.saturating_sub(1)).copied() {
-            if !prev.is_ascii_alphanumeric() {
-                return Some(key);
-            }
+        let prev = raw_bytes.get(prefix_len.saturating_sub(1)).copied()?;
+        let first = suffix.as_bytes().first().copied()?;
+        let second = suffix.as_bytes().get(1).copied();
+        if is_sensitive_prefix_boundary(prev, first, second) {
+            return Some(key);
         }
     }
     None
@@ -471,12 +565,7 @@ fn take_auth_header_value_len(text: &str) -> usize {
         }
         if let Some(quote_byte) = in_quote {
             if byte == b'\\' && quote_byte == b'"' {
-                let next_idx = index.saturating_add(1);
-                let step = text
-                    .get(next_idx..)
-                    .and_then(|rest| rest.chars().next())
-                    .map_or(0, char::len_utf8);
-                index = next_idx.saturating_add(step);
+                index = advance_escaped_char(text, index);
                 continue;
             }
             index = index.saturating_add(1);
@@ -500,7 +589,7 @@ fn take_auth_header_value_len(text: &str) -> usize {
         .map_or(0, |slice| slice.trim_end().len())
 }
 
-fn take_quoted_value_len(text: &str, quote_byte: u8) -> usize {
+fn take_quoted_value_len(text: &str, style: QuoteStyle) -> usize {
     let bytes = text.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -510,21 +599,53 @@ fn take_quoted_value_len(text: &str, quote_byte: u8) -> usize {
         if matches!(byte, b'\n' | b'\r') {
             return text.get(..index).map_or(0, |slice| slice.trim_end().len());
         }
-        if byte == b'\\' && quote_byte == b'"' {
-            let next_idx = index.saturating_add(1);
-            let step = text
-                .get(next_idx..)
-                .and_then(|rest| rest.chars().next())
-                .map_or(0, char::len_utf8);
-            index = next_idx.saturating_add(step);
-            continue;
+        match style {
+            QuoteStyle::EscapedDouble => {
+                if byte == b'\\' && bytes.get(index.saturating_add(1)) == Some(&b'"') {
+                    return index;
+                }
+                if byte == b'\\' {
+                    index = advance_escaped_char(text, index);
+                    continue;
+                }
+                index = index.saturating_add(1);
+            }
+            QuoteStyle::Single(quote_byte) => {
+                if byte == b'\\' && quote_byte == b'"' {
+                    index = advance_escaped_char(text, index);
+                    continue;
+                }
+                if byte == quote_byte {
+                    return index;
+                }
+                index = index.saturating_add(1);
+            }
         }
-        if byte == quote_byte {
-            return index;
-        }
-        index = index.saturating_add(1);
     }
     text.trim_end_matches(['\r', '\n']).len()
+}
+
+fn take_unquoted_assignment_len(text: &str) -> usize {
+    text.bytes()
+        .take_while(|&byte| {
+            !byte.is_ascii_whitespace()
+                && !matches!(
+                    byte,
+                    b',' | b';' | b'}' | b']' | b')' | b'"' | b'\'' | b'\\' | b'<' | b'>'
+                )
+        })
+        .count()
+}
+
+fn advance_escaped_char(text: &str, backslash_idx: usize) -> usize {
+    let next_idx = backslash_idx.saturating_add(1);
+    let Some(rest) = text.get(next_idx..) else {
+        return text.len();
+    };
+    match rest.chars().next() {
+        Some(ch) => next_idx.saturating_add(ch.len_utf8()),
+        None => text.len(),
+    }
 }
 
 const fn is_token_byte(byte: u8) -> bool {
@@ -574,5 +695,93 @@ mod tests {
         let proxy = "Proxy-Authorization: Basic ZmFrZTpzZWNyZXQ=";
         let scrubbed_proxy = scrub_generic_secret_patterns(proxy);
         assert_eq!(scrubbed_proxy, "Proxy-Authorization: [REDACTED]");
+    }
+
+    #[test]
+    fn text_redactor_scrubs_prefixed_env_headers_camelcase_and_escaped_json_assignments() {
+        let cases = [
+            (
+                "OPENAI_API_KEY=fake_openai_val_12345",
+                "OPENAI_API_KEY=[REDACTED]",
+            ),
+            (
+                "DATABASE_PASSWORD=fake_db_pass_98765",
+                "DATABASE_PASSWORD=[REDACTED]",
+            ),
+            (
+                "GITHUB_TOKEN=fake_gh_token_54321",
+                "GITHUB_TOKEN=[REDACTED]",
+            ),
+            (
+                "X-Auth-Token: fake_header_token_11111",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Custom-Api-Key: fake_custom_api_22222",
+                "X-Custom-Api-Key: [REDACTED]",
+            ),
+            (
+                "servicePassword=fake_camel_pw_33333",
+                "servicePassword=[REDACTED]",
+            ),
+            (
+                "HTTPPassword=fake_acronym_pw_44444",
+                "HTTPPassword=[REDACTED]",
+            ),
+            (
+                r#"{\"api_key\": \"fake_escaped_json_55555\"}"#,
+                r#"{\"api_key\": \"[REDACTED]\"}"#,
+            ),
+            (
+                r#"{\"OPENAI_API_KEY\": \"fake_escaped_env_66666\"}"#,
+                r#"{\"OPENAI_API_KEY\": \"[REDACTED]\"}"#,
+            ),
+            (
+                r#"{\"servicePassword\": \"fake_escaped_camel_77777\"}"#,
+                r#"{\"servicePassword\": \"[REDACTED]\"}"#,
+            ),
+            (
+                r#"Authorization: Bearer \"fake_escaped_bearer_88888\""#,
+                "Authorization: [REDACTED]",
+            ),
+            (
+                r#"header Bearer \"fake_escaped_bearer_88888\""#,
+                r#"header Bearer \"[REDACTED]\""#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                scrub_generic_secret_patterns(input),
+                expected,
+                "input: {input}"
+            );
+        }
+
+        // Ordinary identifiers must not trigger false positives.
+        let safe = "tokenizer=gpt4 betoken=abcd1234 my_secret_count=12345";
+        assert_eq!(scrub_generic_secret_patterns(safe), safe);
+    }
+
+    #[test]
+    fn text_redactor_applies_overlapping_registered_literals_longest_first() {
+        let short_secret = "shared-secret";
+        let long_secret = "shared-secret-extended-9999";
+        let staggered = "extended-9999-tail-secret";
+
+        // Register shorter literal BEFORE longer literal to prove insertion order cannot leak tails.
+        let redactor = TextRedactor::new()
+            .with_literal(short_secret)
+            .with_literal(long_secret)
+            .with_literal(staggered);
+
+        let scrubbed_long = redactor.redact(&format!("value={long_secret}!"));
+        assert_eq!(scrubbed_long, "value=[REDACTED]!");
+        assert!(!scrubbed_long.contains("extended"));
+        assert!(!scrubbed_long.contains("9999"));
+
+        let scrubbed_staggered = redactor.redact("shared-secret-extended-9999-tail-secret");
+        assert_eq!(scrubbed_staggered, "[REDACTED]");
+        assert!(!scrubbed_staggered.contains("tail"));
     }
 }

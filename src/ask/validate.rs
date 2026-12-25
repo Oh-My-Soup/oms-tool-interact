@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use oms_sdk::sanitize_terminal_text;
 use serde_json::{Value, json};
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
         MultiSelectFieldSpec, SelectFieldSpec, TextFieldSpec,
     },
     error::InteractError,
+    redaction::sanitize_single_line,
 };
 
 /// JSON Schema advertised in [`crate::AskTool`]'s [`oms_contracts::ToolDescriptor`].
@@ -97,13 +99,15 @@ pub(super) fn validate_non_blank_text(
     text: &str,
     max_bytes: usize,
 ) -> Result<(), InteractError> {
-    if text.trim().is_empty() {
+    validate_optional_text(field, text, max_bytes)?;
+    let sanitized = sanitize_terminal_text(text);
+    if sanitized.trim().is_empty() {
         return Err(InteractError::InvalidInput {
             field,
             reason: "must not be empty or whitespace-only".to_owned(),
         });
     }
-    validate_optional_text(field, text, max_bytes)
+    Ok(())
 }
 
 pub(super) fn validate_optional_text(
@@ -261,18 +265,18 @@ fn validate_confirm_spec(spec: &ConfirmFieldSpec) -> Result<(), InteractError> {
     let yes_label = match &spec.confirm_label {
         Some(label) => {
             validate_non_blank_text("confirm.confirm_label", label, MAX_ASK_CHOICE_LABEL_BYTES)?;
-            label.trim()
+            sanitize_single_line(label)
         }
-        None => DEFAULT_CONFIRM_YES_LABEL,
+        None => DEFAULT_CONFIRM_YES_LABEL.to_owned(),
     };
     let no_label = match &spec.cancel_label {
         Some(label) => {
             validate_non_blank_text("confirm.cancel_label", label, MAX_ASK_CHOICE_LABEL_BYTES)?;
-            label.trim()
+            sanitize_single_line(label)
         }
-        None => DEFAULT_CONFIRM_NO_LABEL,
+        None => DEFAULT_CONFIRM_NO_LABEL.to_owned(),
     };
-    if yes_label.eq_ignore_ascii_case(no_label) {
+    if yes_label.trim().eq_ignore_ascii_case(no_label.trim()) {
         return Err(InteractError::InvalidInput {
             field: "confirm.cancel_label",
             reason: "confirm_label and cancel_label must be distinct".to_owned(),

@@ -13,7 +13,8 @@ use oms_sdk::{
 use oms_tool_interact::{
     ASK_TOOL_ID, AskAnswer, AskChoice, AskConfig, AskField, AskFieldId, AskInput, AskKind,
     AskResult, AskTool, ChannelHostUiBridge, ConfirmFieldSpec, HostUiChannel, InteractError,
-    MAX_ASK_CHOICES, MAX_ASK_FIELDS, MultiSelectFieldSpec, SelectFieldSpec, TextFieldSpec,
+    MAX_ASK_ANSWER_BYTES, MAX_ASK_CHOICES, MAX_ASK_FIELDS, MultiSelectFieldSpec, SelectFieldSpec,
+    TextFieldSpec,
 };
 use serde_json::json;
 
@@ -237,11 +238,17 @@ async fn ask_dispatches_multi_field_form_across_host_ui_requests() {
             })
             .unwrap();
 
-        // 3. MultiSelect field -> TUI single-shot InputProvided with note
+        // 3. MultiSelect field -> real TUI HostUiDialogState reply preserving "[ ] " prefixes
         let step_three = handle.next_request().await.expect("multi_select prompt");
         let req_id_three = match step_three.request() {
-            HostUiRequest::SelectOption { request_id, .. } => {
+            HostUiRequest::SelectOption {
+                request_id,
+                options,
+                ..
+            } => {
                 assert_eq!(request_id, "ask:s7:c42:4");
+                assert_eq!(options[1], "[ ] Clippy");
+                assert_eq!(options[2], "[ ] Tests");
                 request_id.clone()
             }
             other => panic!("expected SelectOption for multi_select, got {other:?}"),
@@ -249,7 +256,7 @@ async fn ask_dispatches_multi_field_form_across_host_ui_requests() {
         step_three
             .respond(HostUiResponse::InputProvided {
                 request_id: req_id_three,
-                value: "Clippy (note: deny warnings), Tests".to_owned(),
+                value: "[ ] Clippy (note: deny warnings), [ ] Tests".to_owned(),
             })
             .unwrap();
 
@@ -796,15 +803,16 @@ async fn ask_respects_user_dismissal_cooperative_cancel_and_timeout() {
     dismiss_task.await.unwrap();
     assert!(matches!(dismiss_err, SdkError::Cancelled(_)));
 
-    // 2. Cooperative cancellation -> Cancelled
+    // 2. Cooperative cancellation -> Cancelled (hold pending until execute returns)
     let (bridge_cancel, mut handle_cancel) = ChannelHostUiBridge::pair(2);
     let cancel_tool = AskTool::new(Arc::new(bridge_cancel));
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let (release_cancel_tx, release_cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let cancel_task = tokio::spawn(async move {
-        let _pending = handle_cancel.next_request().await.unwrap();
+        let pending = handle_cancel.next_request().await.unwrap();
         cancel_tx.send(true).unwrap();
-        // Hold pending until caller finishes cancelling.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release_cancel_rx.await.unwrap();
+        drop(pending);
     });
     let cancel_err = cancel_tool
         .execute(
@@ -813,15 +821,21 @@ async fn ask_respects_user_dismissal_cooperative_cancel_and_timeout() {
         )
         .await
         .expect_err("cooperative cancel must stop prompt");
+    release_cancel_tx.send(()).unwrap();
     cancel_task.await.unwrap();
-    assert!(matches!(cancel_err, SdkError::Cancelled(_)));
+    assert!(
+        matches!(&cancel_err, SdkError::Cancelled(msg) if msg.contains("waiting for user input")),
+        "expected cooperative cancel error rather than channel drop, got {cancel_err:?}"
+    );
 
-    // 3. Timeout expiry -> TimedOut
+    // 3. Timeout expiry -> TimedOut (hold pending until execute returns)
     let (bridge_timeout, mut handle_timeout) = ChannelHostUiBridge::pair(2);
     let timeout_tool = AskTool::new(Arc::new(bridge_timeout));
+    let (release_timeout_tx, release_timeout_rx) = tokio::sync::oneshot::channel::<()>();
     let timeout_task = tokio::spawn(async move {
-        let _pending = handle_timeout.next_request().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let pending = handle_timeout.next_request().await.unwrap();
+        release_timeout_rx.await.unwrap();
+        drop(pending);
     });
     let timeout_err = timeout_tool
         .execute(
@@ -834,6 +848,7 @@ async fn ask_respects_user_dismissal_cooperative_cancel_and_timeout() {
         )
         .await
         .expect_err("timeout must fail with TimedOut");
+    release_timeout_tx.send(()).unwrap();
     timeout_task.await.unwrap();
     assert!(matches!(timeout_err, SdkError::TimedOut(_)));
 }
@@ -972,4 +987,343 @@ async fn ask_handles_json_array_multi_select_comma_labels_notes_and_retry_exhaus
         .expect_err("exhausted retries must fail closed");
     retry_task.await.unwrap();
     assert!(matches!(retry_err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn ask_multi_select_handles_bracket_labels_tui_prefixes_and_other_follow_up_prompt() {
+    let (bridge, mut handle) = ChannelHostUiBridge::pair(8);
+    let tool = AskTool::new(Arc::new(bridge));
+
+    let args = json!({
+        "kind": "form",
+        "title": "TUI multi-select integration",
+        "fields": [
+            {
+                "kind": "multi_select",
+                "id": "priorities",
+                "prompt": "Pick priorities",
+                "choices": [
+                    { "value": "p0", "label": "[P0] Critical" },
+                    { "value": "p1", "label": "[P1] High" }
+                ]
+            },
+            {
+                "kind": "multi_select",
+                "id": "targets",
+                "prompt": "Pick targets",
+                "allow_other": true,
+                "min_selections": 1,
+                "choices": [
+                    { "value": "clippy", "label": "Clippy" },
+                    { "value": "tests", "label": "Tests" }
+                ]
+            }
+        ]
+    });
+
+    let frontend_task = tokio::spawn(async move {
+        // 1. Choice labels starting with '[' work both with and without "[ ] " TUI prefix.
+        let req_one = handle.next_request().await.unwrap();
+        let id_one = oms_tool_interact::request_id_of(req_one.request()).to_owned();
+        req_one
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_one,
+                value: "[P0] Critical, [ ] [P1] High".to_owned(),
+            })
+            .unwrap();
+
+        // 2. Selecting "[ ] Other (type your own)" in InputProvided must prompt for custom value
+        // rather than recording the literal placeholder string.
+        let req_two = handle.next_request().await.unwrap();
+        let id_two = oms_tool_interact::request_id_of(req_two.request()).to_owned();
+        req_two
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_two,
+                value: "[ ] Clippy, [ ] Other (type your own) (note: custom target)".to_owned(),
+            })
+            .unwrap();
+
+        let req_other = handle.next_request().await.unwrap();
+        let id_other = match req_other.request() {
+            HostUiRequest::PromptInput {
+                request_id, prompt, ..
+            } => {
+                assert!(prompt.contains("Specify custom answer"));
+                request_id.clone()
+            }
+            other => panic!("expected follow-up PromptInput for Other, got {other:?}"),
+        };
+        req_other
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_other,
+                value: "miri".to_owned(),
+            })
+            .unwrap();
+    });
+
+    let output = tool
+        .execute(make_invocation(args), make_context(CancelSignal::never()))
+        .await
+        .expect("bracket labels and multi_select Other follow-up must succeed");
+    frontend_task.await.unwrap();
+
+    let parsed: AskResult = serde_json::from_value(output.details_json).unwrap();
+    assert_eq!(
+        parsed.answers.get(&AskFieldId::new("priorities").unwrap()),
+        Some(&AskAnswer::MultiSelect {
+            values: vec!["p0".to_owned(), "p1".to_owned()],
+            labels: vec!["[P0] Critical".to_owned(), "[P1] High".to_owned()],
+            custom: None,
+            notes: Vec::new(),
+        })
+    );
+    match parsed.answers.get(&AskFieldId::new("targets").unwrap()) {
+        Some(AskAnswer::MultiSelect {
+            values,
+            custom,
+            notes,
+            ..
+        }) => {
+            assert_eq!(values, &["clippy"]);
+            assert_eq!(custom.as_deref(), Some("miri"));
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].choice, "miri");
+            assert_eq!(notes[0].note, "custom target");
+        }
+        other => panic!("expected MultiSelect with custom follow-up, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ask_enforces_input_provided_size_nul_and_ansi_sanitized_validation_bounds() {
+    // 1. ANSI/bidi-only blank prompts, titles, labels, and identical sanitized confirm labels fail closed.
+    let ansi_blank_prompt = AskInput::Text {
+        id: None,
+        prompt: "\x1b[31m   \x1b[0m\u{202E}".to_owned(),
+        placeholder: None,
+        default_value: None,
+        required: true,
+        min_length: None,
+        max_length: None,
+        timeout_ms: None,
+    };
+    assert!(matches!(
+        ansi_blank_prompt.validate(),
+        Err(InteractError::InvalidInput {
+            field: "text.prompt",
+            ..
+        })
+    ));
+
+    let ansi_blank_choice = AskField::Select(SelectFieldSpec {
+        id: AskFieldId::new("sel").unwrap(),
+        prompt: "Pick one".to_owned(),
+        choices: vec![AskChoice {
+            value: "a".to_owned(),
+            label: "\x1b]0;hidden\x07".to_owned(),
+            description: None,
+        }],
+        default_value: None,
+        allow_other: false,
+        required: true,
+    });
+    assert!(matches!(
+        ansi_blank_choice.validate(),
+        Err(InteractError::InvalidInput {
+            field: "choice.label",
+            ..
+        })
+    ));
+
+    let identical_ansi_confirm = AskField::Confirm(ConfirmFieldSpec {
+        id: AskFieldId::new("ok").unwrap(),
+        prompt: "Proceed?".to_owned(),
+        confirm_label: Some("\x1b[31mYes\x1b[0m".to_owned()),
+        cancel_label: Some("Yes".to_owned()),
+        default_value: None,
+    });
+    assert!(matches!(
+        identical_ansi_confirm.validate(),
+        Err(InteractError::InvalidInput {
+            field: "confirm.cancel_label",
+            ..
+        })
+    ));
+
+    // 2. Oversized InputProvided rejected fail-closed for select and confirm (CS-37).
+    let oversized = "x".repeat(MAX_ASK_ANSWER_BYTES + 1);
+    for input in [
+        AskInput::Confirm {
+            id: None,
+            prompt: "Proceed?".to_owned(),
+            confirm_label: None,
+            cancel_label: None,
+            default_value: None,
+            timeout_ms: None,
+        },
+        AskInput::Select {
+            id: None,
+            prompt: "Choose".to_owned(),
+            choices: vec![AskChoice {
+                value: "a".to_owned(),
+                label: "A".to_owned(),
+                description: None,
+            }],
+            default_value: None,
+            allow_other: false,
+            required: true,
+            timeout_ms: None,
+        },
+    ] {
+        let (bridge, mut handle) = ChannelHostUiBridge::pair(2);
+        let tool = AskTool::new(Arc::new(bridge));
+        let payload = oversized.clone();
+        let responder = tokio::spawn(async move {
+            let req = handle.next_request().await.unwrap();
+            let req_id = oms_tool_interact::request_id_of(req.request()).to_owned();
+            req.respond(HostUiResponse::InputProvided {
+                request_id: req_id,
+                value: payload,
+            })
+            .unwrap();
+        });
+        let err = tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(1),
+                input,
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("oversized InputProvided must fail closed");
+        responder.await.unwrap();
+        assert!(matches!(
+            err,
+            InteractError::LimitExceeded {
+                max: MAX_ASK_ANSWER_BYTES,
+                ..
+            }
+        ));
+    }
+
+    // 3. NUL bytes (raw and JSON-escaped) rejected fail-closed in multi_select InputProvided.
+    for nul_payload in [
+        "[ ] Clippy\0".to_owned(),
+        r#"["clippy", "bad\u0000val"]"#.to_owned(),
+    ] {
+        let (bridge, mut handle) = ChannelHostUiBridge::pair(2);
+        let tool = AskTool::new(Arc::new(bridge));
+        let responder = tokio::spawn(async move {
+            let req = handle.next_request().await.unwrap();
+            let req_id = oms_tool_interact::request_id_of(req.request()).to_owned();
+            req.respond(HostUiResponse::InputProvided {
+                request_id: req_id,
+                value: nul_payload,
+            })
+            .unwrap();
+        });
+        let err = tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(2),
+                AskInput::MultiSelect {
+                    id: None,
+                    prompt: "Checks".to_owned(),
+                    choices: vec![AskChoice {
+                        value: "clippy".to_owned(),
+                        label: "Clippy".to_owned(),
+                        description: None,
+                    }],
+                    default_values: Vec::new(),
+                    min_selections: None,
+                    max_selections: None,
+                    allow_other: true,
+                    timeout_ms: None,
+                },
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("NUL bytes in multi_select reply must fail closed");
+        responder.await.unwrap();
+        assert!(matches!(
+            err,
+            InteractError::InvalidInput {
+                field: "multi_select.answer",
+                ..
+            }
+        ));
+    }
+
+    // 4. Non-string JSON array in multi_select InputProvided fails with HostUiProtocolViolation.
+    let (bridge_json, mut handle_json) = ChannelHostUiBridge::pair(2);
+    let json_tool = AskTool::new(Arc::new(bridge_json));
+    let json_responder = tokio::spawn(async move {
+        let req = handle_json.next_request().await.unwrap();
+        let req_id = oms_tool_interact::request_id_of(req.request()).to_owned();
+        req.respond(HostUiResponse::InputProvided {
+            request_id: req_id,
+            value: r#"["clippy", 123]"#.to_owned(),
+        })
+        .unwrap();
+    });
+    let json_err = json_tool
+        .ask_structured(
+            SessionId::new(1),
+            LogicalCallId::new(3),
+            AskInput::MultiSelect {
+                id: None,
+                prompt: "Checks".to_owned(),
+                choices: vec![AskChoice {
+                    value: "clippy".to_owned(),
+                    label: "Clippy".to_owned(),
+                    description: None,
+                }],
+                default_values: Vec::new(),
+                min_selections: None,
+                max_selections: None,
+                allow_other: true,
+                timeout_ms: None,
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .expect_err("non-string JSON array must fail closed");
+    json_responder.await.unwrap();
+    assert!(matches!(
+        json_err,
+        InteractError::HostUiProtocolViolation { .. }
+    ));
+}
+
+#[tokio::test]
+async fn ask_execute_cancels_while_waiting_for_earlier_settled() {
+    let (bridge, _handle) = ChannelHostUiBridge::pair(2);
+    let tool = AskTool::new(Arc::new(bridge));
+    let (_settled_tx, settled_rx) = tokio::sync::watch::channel(0usize);
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("no fs needed for ask")),
+        progress: ProgressReporter::noop(LogicalCallId::new(42)),
+        cancel: cancel_signal,
+        earlier_settled: EarlierSettled::new(settled_rx, 1),
+    };
+
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        cancel_tx.send(true).unwrap();
+    });
+
+    let err = tool
+        .execute(
+            make_invocation(json!({ "kind": "confirm", "prompt": "Continue?" })),
+            ctx,
+        )
+        .await
+        .expect_err("cancellation must interrupt earlier_settled.wait()");
+    cancel_task.await.unwrap();
+    assert!(
+        matches!(&err, SdkError::Cancelled(msg) if msg.contains("earlier calls")),
+        "expected Cancelled while awaiting earlier_settled, got {err:?}"
+    );
 }

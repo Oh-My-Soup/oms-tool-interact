@@ -16,7 +16,7 @@ use crate::{
         },
     },
     error::InteractError,
-    redaction::sanitize_single_line,
+    redaction::{sanitize_single_line, truncate_utf8_bytes},
 };
 
 const OTHER_OPTION_LABEL: &str = "Other (type your own)";
@@ -60,6 +60,7 @@ impl AskPromptRunner<'_> {
         }
         let duration = Duration::from_millis(self.timeout_ms);
         let outcome = tokio::select! {
+            biased;
             () = self.cancel.cancelled() => {
                 return Err(InteractError::Cancelled {
                     reason: "ask cancelled while waiting for user input".to_owned(),
@@ -203,6 +204,7 @@ impl AskPromptRunner<'_> {
                 })
             }
             HostUiResponse::InputProvided { value, .. } => {
+                validate_input_provided_raw("confirm.answer", &value)?;
                 let (selected_text, _note) = split_option_note(value.trim());
                 if selected_text == yes_display || selected_text.eq_ignore_ascii_case(&yes_base) {
                     Ok(AskAnswer::Confirm {
@@ -217,9 +219,10 @@ impl AskPromptRunner<'_> {
                         label: no_base,
                     })
                 } else {
+                    let preview = preview_for_error(selected_text);
                     Err(InteractError::HostUiProtocolViolation {
                         reason: format!(
-                            "unrecognized confirm selection `{selected_text}` for `{}`",
+                            "unrecognized confirm selection `{preview}` for `{}`",
                             spec.id
                         ),
                     })
@@ -291,6 +294,7 @@ impl AskPromptRunner<'_> {
                 })
             }
             HostUiResponse::InputProvided { value, .. } => {
+                validate_input_provided_raw("select.answer", &value)?;
                 let trimmed = value.trim();
                 let (selected_token, note) = split_option_note(trimmed);
                 if spec.allow_other && selected_token == OTHER_OPTION_LABEL {
@@ -316,9 +320,10 @@ impl AskPromptRunner<'_> {
                         });
                     }
                 }
+                let preview = preview_for_error(trimmed);
                 Err(InteractError::HostUiProtocolViolation {
                     reason: format!(
-                        "select response `{trimmed}` did not match any declared choice for `{}`",
+                        "select response `{preview}` did not match any declared choice for `{}`",
                         spec.id
                     ),
                 })
@@ -405,13 +410,15 @@ impl AskPromptRunner<'_> {
 
             match response {
                 HostUiResponse::InputProvided { value, .. } => {
-                    return parse_multi_select_input_provided(
-                        spec,
-                        &base_labels,
-                        &value,
-                        min_sel,
-                        max_sel,
-                    );
+                    return self
+                        .resolve_multi_select_input_provided(
+                            spec,
+                            &base_labels,
+                            &prompt_base,
+                            &value,
+                            custom_other.as_deref(),
+                        )
+                        .await;
                 }
                 HostUiResponse::OptionSelected { index, .. } => {
                     if Some(index) == done_row_index {
@@ -486,19 +493,7 @@ impl AskPromptRunner<'_> {
 
         match response {
             HostUiResponse::InputProvided { value, .. } => {
-                if value.len() > MAX_ASK_ANSWER_BYTES {
-                    return Err(InteractError::LimitExceeded {
-                        field: "other.answer",
-                        max: MAX_ASK_ANSWER_BYTES,
-                        actual: value.len(),
-                    });
-                }
-                if value.bytes().any(|byte| byte == 0) {
-                    return Err(InteractError::InvalidInput {
-                        field: "other.answer",
-                        reason: "custom answer must not contain NUL bytes".to_owned(),
-                    });
-                }
+                validate_input_provided_raw("other.answer", &value)?;
                 let trimmed = value.trim().to_owned();
                 if required && trimmed.is_empty() {
                     return Err(InteractError::InvalidInput {
@@ -519,6 +514,166 @@ impl AskPromptRunner<'_> {
                 })
             }
         }
+    }
+
+    async fn resolve_multi_select_input_provided(
+        &mut self,
+        spec: &MultiSelectFieldSpec,
+        base_labels: &[String],
+        prompt_base: &str,
+        raw_value: &str,
+        existing_custom_other: Option<&str>,
+    ) -> Result<AskAnswer, InteractError> {
+        let min_sel = spec.min_selections.unwrap_or(0);
+        let max_sel = spec.max_selections.unwrap_or(
+            spec.choices
+                .len()
+                .saturating_add(usize::from(spec.allow_other)),
+        );
+        validate_input_provided_raw("multi_select.answer", raw_value)?;
+        let trimmed = raw_value.trim();
+        let raw_items: Vec<String> = if trimmed.is_empty() {
+            Vec::new()
+        } else if trimmed.starts_with('[') {
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
+                parsed
+            } else if match_choice_token(&spec.choices, base_labels, trimmed).is_none()
+                && matches!(
+                    serde_json::from_str::<serde_json::Value>(trimmed),
+                    Ok(serde_json::Value::Array(_))
+                )
+            {
+                return Err(InteractError::HostUiProtocolViolation {
+                    reason: format!(
+                        "malformed JSON array in multi_select response for `{}`: expected array of strings",
+                        spec.id
+                    ),
+                });
+            } else {
+                split_multi_select_tokens(trimmed, &spec.choices, base_labels, spec.allow_other)
+            }
+        } else {
+            split_multi_select_tokens(trimmed, &spec.choices, base_labels, spec.allow_other)
+        };
+
+        let mut selected = BTreeSet::new();
+        let mut notes = Vec::new();
+        let mut custom_other: Option<String> = None;
+        let mut needs_custom_other_prompt = false;
+        let mut other_note: Option<String> = None;
+
+        for raw_item in raw_items {
+            if raw_item.bytes().any(|byte| byte == 0) {
+                return Err(InteractError::InvalidInput {
+                    field: "multi_select.answer",
+                    reason: "answer must not contain NUL bytes".to_owned(),
+                });
+            }
+            let (base_token, maybe_note) = split_option_note(raw_item.trim());
+            let is_checked_prefix =
+                base_token.starts_with("[x] ") || base_token.starts_with("[X] ");
+            let clean_token = strip_checkbox_prefix(base_token).trim();
+            if clean_token.is_empty() || clean_token == DONE_SELECTING_LABEL {
+                continue;
+            }
+            if let Some(idx) = match_choice_token(&spec.choices, base_labels, base_token) {
+                selected.insert(idx);
+                if let Some(note_text) = maybe_note {
+                    if let Some(choice) = spec.choices.get(idx) {
+                        notes.push(OptionNote {
+                            choice: choice.value.clone(),
+                            note: note_text,
+                        });
+                    }
+                }
+            } else if spec.allow_other && clean_token == OTHER_OPTION_LABEL {
+                if is_checked_prefix {
+                    if let Some(existing) = existing_custom_other {
+                        if custom_other.is_none() && !needs_custom_other_prompt {
+                            custom_other = Some(existing.to_owned());
+                            if let Some(note_text) = maybe_note {
+                                notes.push(OptionNote {
+                                    choice: existing.to_owned(),
+                                    note: note_text,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if custom_other.is_some() {
+                    let preview = preview_for_error(clean_token);
+                    return Err(InteractError::HostUiProtocolViolation {
+                        reason: format!(
+                            "conflicting multi_select custom item `{preview}` for `{}`",
+                            spec.id
+                        ),
+                    });
+                }
+                needs_custom_other_prompt = true;
+                if let Some(note_text) = maybe_note {
+                    other_note = Some(note_text);
+                }
+            } else if spec.allow_other && custom_other.is_none() && !needs_custom_other_prompt {
+                custom_other = Some(clean_token.to_owned());
+                if let Some(note_text) = maybe_note {
+                    notes.push(OptionNote {
+                        choice: clean_token.to_owned(),
+                        note: note_text,
+                    });
+                }
+            } else {
+                let preview = preview_for_error(clean_token);
+                return Err(InteractError::HostUiProtocolViolation {
+                    reason: format!(
+                        "unrecognized multi_select item `{preview}` for `{}`",
+                        spec.id
+                    ),
+                });
+            }
+        }
+
+        let total_selected = selected.len().saturating_add(usize::from(
+            custom_other.is_some() || needs_custom_other_prompt,
+        ));
+        if total_selected < min_sel {
+            return Err(InteractError::InvalidInput {
+                field: "multi_select.answer",
+                reason: format!(
+                    "expected at least {min_sel} selections for `{}`, got {total_selected}",
+                    spec.id
+                ),
+            });
+        }
+        if total_selected > max_sel {
+            return Err(InteractError::InvalidInput {
+                field: "multi_select.answer",
+                reason: format!(
+                    "expected at most {max_sel} selections for `{}`, got {total_selected}",
+                    spec.id
+                ),
+            });
+        }
+
+        if needs_custom_other_prompt {
+            let custom_text = self
+                .prompt_custom_other(&spec.id, prompt_base, true)
+                .await?;
+            if let Some(note_text) = other_note {
+                notes.push(OptionNote {
+                    choice: custom_text.clone(),
+                    note: note_text,
+                });
+            }
+            custom_other = Some(custom_text);
+        }
+
+        Ok(build_multi_select_answer(
+            spec,
+            &selected,
+            custom_other,
+            notes,
+        ))
     }
 }
 
@@ -683,128 +838,69 @@ fn split_option_note(raw: &str) -> (&str, Option<String>) {
     (raw.trim(), None)
 }
 
+fn validate_input_provided_raw(field: &'static str, value: &str) -> Result<(), InteractError> {
+    if value.len() > MAX_ASK_ANSWER_BYTES {
+        return Err(InteractError::LimitExceeded {
+            field,
+            max: MAX_ASK_ANSWER_BYTES,
+            actual: value.len(),
+        });
+    }
+    if value.bytes().any(|byte| byte == 0) {
+        return Err(InteractError::InvalidInput {
+            field,
+            reason: "answer must not contain NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn preview_for_error(raw: &str) -> String {
+    const MAX_ERROR_PREVIEW_BYTES: usize = 128;
+    truncate_utf8_bytes(&sanitize_single_line(raw), MAX_ERROR_PREVIEW_BYTES)
+}
+
 fn match_choice_token(
     choices: &[AskChoice],
     display_labels: &[String],
     token: &str,
 ) -> Option<usize> {
-    let stripped = strip_checkbox_prefix(token).trim();
-    for (index, display) in display_labels.iter().enumerate() {
-        if stripped == display.as_str() {
-            return Some(index);
+    let raw_trimmed = token.trim();
+    let stripped = strip_checkbox_prefix(raw_trimmed).trim();
+    for candidate in [raw_trimmed, stripped] {
+        for (index, display) in display_labels.iter().enumerate() {
+            if candidate == display.as_str() {
+                return Some(index);
+            }
         }
-    }
-    for (index, choice) in choices.iter().enumerate() {
-        let clean_label = sanitize_single_line(&choice.label);
-        if stripped == choice.value || stripped == clean_label {
-            return Some(index);
+        for (index, choice) in choices.iter().enumerate() {
+            let clean_label = sanitize_single_line(&choice.label);
+            if candidate == choice.value || candidate == clean_label {
+                return Some(index);
+            }
         }
     }
     None
 }
 
-fn parse_multi_select_input_provided(
-    spec: &MultiSelectFieldSpec,
+fn is_known_multi_select_token(
+    choices: &[AskChoice],
     base_labels: &[String],
-    raw_value: &str,
-    min_sel: usize,
-    max_sel: usize,
-) -> Result<AskAnswer, InteractError> {
-    if raw_value.len() > MAX_ASK_ANSWER_BYTES {
-        return Err(InteractError::LimitExceeded {
-            field: "multi_select.answer",
-            max: MAX_ASK_ANSWER_BYTES,
-            actual: raw_value.len(),
-        });
+    allow_other: bool,
+    token: &str,
+) -> bool {
+    if match_choice_token(choices, base_labels, token).is_some() {
+        return true;
     }
-    let trimmed = raw_value.trim();
-    let raw_items: Vec<String> = if trimmed.is_empty() {
-        Vec::new()
-    } else if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<String>>(trimmed).map_err(|error| {
-            InteractError::HostUiProtocolViolation {
-                reason: format!(
-                    "malformed JSON array in multi_select response for `{}`: {error}",
-                    spec.id
-                ),
-            }
-        })?
-    } else {
-        split_multi_select_tokens(trimmed, &spec.choices, base_labels)
-    };
-
-    let mut selected = BTreeSet::new();
-    let mut notes = Vec::new();
-    let mut custom_other: Option<String> = None;
-
-    for raw_item in raw_items {
-        let (base_token, maybe_note) = split_option_note(raw_item.trim());
-        let clean_token = strip_checkbox_prefix(base_token).trim();
-        if clean_token.is_empty() || clean_token == DONE_SELECTING_LABEL {
-            continue;
-        }
-        if let Some(idx) = match_choice_token(&spec.choices, base_labels, clean_token) {
-            selected.insert(idx);
-            if let Some(note_text) = maybe_note {
-                if let Some(choice) = spec.choices.get(idx) {
-                    notes.push(OptionNote {
-                        choice: choice.value.clone(),
-                        note: note_text,
-                    });
-                }
-            }
-        } else if spec.allow_other && custom_other.is_none() {
-            custom_other = Some(clean_token.to_owned());
-            if let Some(note_text) = maybe_note {
-                notes.push(OptionNote {
-                    choice: clean_token.to_owned(),
-                    note: note_text,
-                });
-            }
-        } else {
-            return Err(InteractError::HostUiProtocolViolation {
-                reason: format!(
-                    "unrecognized multi_select item `{clean_token}` for `{}`",
-                    spec.id
-                ),
-            });
-        }
-    }
-
-    let total_selected = selected
-        .len()
-        .saturating_add(usize::from(custom_other.is_some()));
-    if total_selected < min_sel {
-        return Err(InteractError::InvalidInput {
-            field: "multi_select.answer",
-            reason: format!(
-                "expected at least {min_sel} selections for `{}`, got {total_selected}",
-                spec.id
-            ),
-        });
-    }
-    if total_selected > max_sel {
-        return Err(InteractError::InvalidInput {
-            field: "multi_select.answer",
-            reason: format!(
-                "expected at most {max_sel} selections for `{}`, got {total_selected}",
-                spec.id
-            ),
-        });
-    }
-
-    Ok(build_multi_select_answer(
-        spec,
-        &selected,
-        custom_other,
-        notes,
-    ))
+    let stripped = strip_checkbox_prefix(token.trim()).trim();
+    stripped == DONE_SELECTING_LABEL || (allow_other && stripped == OTHER_OPTION_LABEL)
 }
 
 fn split_multi_select_tokens(
     trimmed: &str,
     choices: &[AskChoice],
     base_labels: &[String],
+    allow_other: bool,
 ) -> Vec<String> {
     let raw_parts: Vec<&str> = trimmed.split(", ").collect();
     let mut combined = Vec::new();
@@ -816,7 +912,7 @@ fn split_multi_select_tokens(
             if let Some(slice) = raw_parts.get(index..end) {
                 let candidate = slice.join(", ");
                 let (base_token, _) = split_option_note(candidate.trim());
-                if match_choice_token(choices, base_labels, base_token).is_some() {
+                if is_known_multi_select_token(choices, base_labels, allow_other, base_token) {
                     matched_span = Some((end, candidate));
                     break;
                 }

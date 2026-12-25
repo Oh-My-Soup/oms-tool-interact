@@ -3,15 +3,17 @@
 
 use std::sync::Arc;
 
-use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_contracts::{
+    BranchId, CapabilitySpec, ContentBlock, LogicalCallId, SessionId, ToolInvocation, TurnId,
+};
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter, SdkError,
     Tool, ToolExecutionContext,
 };
 use oms_tool_interact::{
-    FieldUpdate, InteractError, MAX_TODO_DEPTH, MAX_TODO_ITEMS_PER_SESSION, REDACTED_MARKER,
-    TODO_TOOL_ID, TextRedactor, TodoInput, TodoItemId, TodoOp, TodoStatus, TodoTool,
-    TodoToolDetails, project_todo_hud, session_todo_file_name,
+    AddTodoItem, FieldUpdate, InteractError, MAX_TODO_DEPTH, MAX_TODO_ITEMS_PER_SESSION,
+    REDACTED_MARKER, TODO_TOOL_ID, TextRedactor, TodoInput, TodoItemId, TodoListState, TodoOp,
+    TodoStatus, TodoTool, TodoToolDetails, project_todo_hud, session_todo_file_name,
 };
 use serde_json::json;
 
@@ -657,4 +659,438 @@ async fn todo_redacts_secrets_before_persistence_and_in_debug() {
         .await
         .expect_err("unknown fields must fail closed");
     assert!(matches!(bad_args_err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn todo_redacts_secret_ids_and_reredacts_persisted_state_on_read() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let session = SessionId::new(515);
+    let generic_secret_id = "sk-test-fake-0123456789abcdef";
+    let rotated_secret = "rotated-session-secret-87654321";
+
+    // 1. Add item whose ID itself is a generic secret token -> redacted on write & disk.
+    let initial_tool = TodoTool::with_confined_dir(temp.path()).unwrap();
+    let added = initial_tool
+        .execute_input(
+            session,
+            TodoInput::Add {
+                id: Some(TodoItemId::new(generic_secret_id).unwrap()),
+                title: format!("Carry {rotated_secret} before rotation"),
+                parent_id: None,
+                group: Some(format!("grp-{rotated_secret}")),
+                notes: Some(format!("note {rotated_secret}")),
+                status: Some(TodoStatus::Blocked),
+                blocked_reason: Some(format!("waiting on {rotated_secret}")),
+            },
+        )
+        .unwrap();
+    assert_eq!(added.items.len(), 1);
+    assert!(!added.items[0].id.as_str().contains(generic_secret_id));
+    assert_eq!(added.items[0].id.as_str(), "REDACTED");
+
+    let on_disk =
+        std::fs::read_to_string(temp.path().join(session_todo_file_name(session))).unwrap();
+    assert!(!on_disk.contains(generic_secret_id));
+
+    // Also store a pre-rotation item whose ID contains the rotated literal.
+    initial_tool
+        .execute_input(
+            session,
+            TodoInput::Add {
+                id: Some(TodoItemId::new(rotated_secret).unwrap()),
+                title: "Legacy task".to_owned(),
+                parent_id: None,
+                group: None,
+                notes: None,
+                status: None,
+                blocked_reason: None,
+            },
+        )
+        .unwrap();
+
+    // 2. Reopen with a redactor carrying the newly registered/rotated secret.
+    let rotated_tool = TodoTool::with_confined_dir(temp.path())
+        .unwrap()
+        .with_redactor(TextRedactor::new().with_literal(rotated_secret));
+
+    let loaded = rotated_tool.load_state(session).unwrap();
+    for item in &loaded.items {
+        assert!(!item.id.as_str().contains(rotated_secret));
+        assert!(!item.title.contains(rotated_secret));
+        assert!(!item.group.as_deref().unwrap_or("").contains(rotated_secret));
+        assert!(!item.notes.as_deref().unwrap_or("").contains(rotated_secret));
+        assert!(
+            !item
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(rotated_secret)
+        );
+    }
+
+    let hud = rotated_tool.hud_snapshot(session).unwrap();
+    for row in &hud.visible_items {
+        assert!(!row.id.as_str().contains(rotated_secret));
+        assert!(!row.title.contains(rotated_secret));
+        assert!(!row.group.as_deref().unwrap_or("").contains(rotated_secret));
+        assert!(
+            !row.blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(rotated_secret)
+        );
+    }
+
+    let listed = rotated_tool
+        .execute_input(
+            session,
+            TodoInput::List {
+                status: None,
+                group: None,
+                parent_id: None,
+            },
+        )
+        .unwrap();
+    let listed_json = serde_json::to_string(&listed).unwrap();
+    assert!(!listed_json.contains(rotated_secret));
+    assert!(!listed_json.contains(generic_secret_id));
+
+    // NotFound errors for secret IDs must never echo the raw secret.
+    let missing_err = rotated_tool
+        .execute_input(
+            session,
+            TodoInput::Remove {
+                id: TodoItemId::new("missing-sk-test-secret-0123456789").unwrap(),
+                cascade: false,
+            },
+        )
+        .expect_err("missing item must fail with NotFound");
+    assert!(matches!(missing_err, InteractError::NotFound { .. }));
+    assert!(!missing_err.to_string().contains("sk-test-secret"));
+    assert!(missing_err.to_string().contains("missing-REDACTED"));
+
+    // Updating/removing a secret-ID task using its raw ID matches the redacted stored ID.
+    let removed = rotated_tool
+        .execute_input(
+            session,
+            TodoInput::Remove {
+                id: TodoItemId::new(generic_secret_id).unwrap(),
+                cascade: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        removed.affected_ids,
+        vec![TodoItemId::new("REDACTED").unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn todo_enforces_granted_capabilities_and_invocation_capabilities_validation() {
+    let tool = TodoTool::in_memory();
+    let session_a = SessionId::new(71);
+    let session_b = SessionId::new(72);
+
+    // Malformed arguments must be rejected by invocation_capabilities with InvalidArgument.
+    for malformed in [
+        json!({}),
+        json!({ "op": "bogus" }),
+        json!({ "op": "list", "unexpected": true }),
+        json!({ "op": "add" }),
+        json!("not-an-object"),
+    ] {
+        let err = tool
+            .invocation_capabilities(&malformed)
+            .expect_err("malformed arguments must fail invocation_capabilities");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for {malformed}, got {err:?}"
+        );
+    }
+
+    // Seed one task in session_a with matching SessionRead + SessionAppend grants.
+    let mut write_inv = make_invocation(
+        session_a,
+        json!({ "op": "add", "id": "task-1", "title": "Authorized write" }),
+    );
+    write_inv.granted_capabilities = vec![
+        CapabilitySpec::SessionRead {
+            session_scope: Some(session_a),
+        },
+        CapabilitySpec::SessionAppend {
+            session_scope: Some(session_a),
+        },
+    ];
+    tool.execute(write_inv, make_context()).await.unwrap();
+
+    // Read-only SessionRead grant permits List on session_a, denies every mutating op.
+    let mut read_list = make_invocation(session_a, json!({ "op": "list" }));
+    read_list.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: Some(session_a),
+    }];
+    tool.execute(read_list, make_context()).await.unwrap();
+
+    for mutating_args in [
+        json!({ "op": "add", "title": "Should fail" }),
+        json!({ "op": "update", "id": "task-1", "title": "Nope" }),
+        json!({ "op": "complete", "id": "task-1" }),
+        json!({ "op": "remove", "id": "task-1" }),
+        json!({ "op": "clear" }),
+    ] {
+        let mut denied_inv = make_invocation(session_a, mutating_args.clone());
+        denied_inv.granted_capabilities = vec![CapabilitySpec::SessionRead {
+            session_scope: None,
+        }];
+        let err = tool
+            .execute(denied_inv, make_context())
+            .await
+            .expect_err("mutating todo op must fail under read-only SessionRead grant");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {mutating_args}, got {err:?}"
+        );
+    }
+
+    // Cross-session access under session_scope-restricted grants fails closed.
+    let mut cross_read = make_invocation(session_b, json!({ "op": "list" }));
+    cross_read.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: Some(session_a),
+    }];
+    assert!(matches!(
+        tool.execute(cross_read, make_context()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    let mut cross_write = make_invocation(
+        session_b,
+        json!({ "op": "add", "title": "Cross-session write" }),
+    );
+    cross_write.granted_capabilities = vec![
+        CapabilitySpec::SessionRead {
+            session_scope: Some(session_b),
+        },
+        CapabilitySpec::SessionAppend {
+            session_scope: Some(session_a),
+        },
+    ];
+    assert!(matches!(
+        tool.execute(cross_write, make_context()).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn todo_atomically_rolls_back_next_seq_blocks_completed_parent_mutations_and_indents_deep_hidden_items()
+ {
+    // 1. Failed add_item must NOT increment next_seq.
+    let mut state = TodoListState::empty(SessionId::new(81));
+    let redactor = TextRedactor::new();
+    assert_eq!(state.next_seq, 1);
+
+    let blank_err = state
+        .add_item(
+            AddTodoItem {
+                id: None,
+                title: "   ".to_owned(),
+                parent_id: None,
+                group: None,
+                notes: None,
+                status: None,
+                blocked_reason: None,
+            },
+            100,
+            &redactor,
+        )
+        .expect_err("blank title must fail");
+    assert!(matches!(blank_err, InteractError::InvalidInput { .. }));
+    assert_eq!(state.next_seq, 1);
+    assert_eq!(state.revision, 0);
+
+    let missing_parent_err = state
+        .add_item(
+            AddTodoItem {
+                id: None,
+                title: "Valid title".to_owned(),
+                parent_id: Some(TodoItemId::new("missing").unwrap()),
+                group: None,
+                notes: None,
+                status: None,
+                blocked_reason: None,
+            },
+            100,
+            &redactor,
+        )
+        .expect_err("missing parent must fail");
+    assert!(matches!(missing_parent_err, InteractError::NotFound { .. }));
+    assert_eq!(state.next_seq, 1);
+
+    let first = state
+        .add_item(
+            AddTodoItem {
+                id: None,
+                title: "First real task".to_owned(),
+                parent_id: None,
+                group: None,
+                notes: None,
+                status: None,
+                blocked_reason: None,
+            },
+            100,
+            &redactor,
+        )
+        .unwrap();
+    assert_eq!(first.id.as_str(), "todo-1");
+    assert_eq!(state.next_seq, 2);
+
+    // 2. Completed parent forbids attaching or reopening open/blocked children.
+    let tool = TodoTool::in_memory().with_hud_visible_limit(2);
+    let session = SessionId::new(82);
+    tool.execute_input(
+        session,
+        TodoInput::Add {
+            id: Some(TodoItemId::new("done-parent").unwrap()),
+            title: "Completed epic".to_owned(),
+            parent_id: None,
+            group: None,
+            notes: None,
+            status: Some(TodoStatus::Completed),
+            blocked_reason: None,
+        },
+    )
+    .unwrap();
+
+    for bad_status in [
+        TodoStatus::Pending,
+        TodoStatus::InProgress,
+        TodoStatus::Blocked,
+    ] {
+        let attach_err = tool
+            .execute_input(
+                session,
+                TodoInput::Add {
+                    id: None,
+                    title: "Open child".to_owned(),
+                    parent_id: Some(TodoItemId::new("done-parent").unwrap()),
+                    group: None,
+                    notes: None,
+                    status: Some(bad_status),
+                    blocked_reason: (bad_status == TodoStatus::Blocked)
+                        .then(|| "Blocked".to_owned()),
+                },
+            )
+            .expect_err("attaching non-completed child under completed parent must fail");
+        assert!(matches!(
+            attach_err,
+            InteractError::InvalidTransition { .. }
+        ));
+    }
+
+    // Attaching a Completed child succeeds, but reopening it while parent is Completed fails.
+    tool.execute_input(
+        session,
+        TodoInput::Add {
+            id: Some(TodoItemId::new("done-child").unwrap()),
+            title: "Completed subtask".to_owned(),
+            parent_id: Some(TodoItemId::new("done-parent").unwrap()),
+            group: None,
+            notes: None,
+            status: Some(TodoStatus::Completed),
+            blocked_reason: None,
+        },
+    )
+    .unwrap();
+    let reopen_child_err = tool
+        .execute_input(
+            session,
+            TodoInput::Update {
+                id: TodoItemId::new("done-child").unwrap(),
+                title: None,
+                status: Some(TodoStatus::InProgress),
+                parent_id: FieldUpdate::Unchanged,
+                group: FieldUpdate::Unchanged,
+                notes: FieldUpdate::Unchanged,
+                blocked_reason: FieldUpdate::Unchanged,
+            },
+        )
+        .expect_err("reopening child under completed parent must fail");
+    assert!(matches!(
+        reopen_child_err,
+        InteractError::InvalidTransition { .. }
+    ));
+
+    // Reparenting an open task under a Completed parent also fails.
+    tool.execute_input(
+        session,
+        TodoInput::Add {
+            id: Some(TodoItemId::new("open-root").unwrap()),
+            title: "Open root".to_owned(),
+            parent_id: None,
+            group: None,
+            notes: None,
+            status: Some(TodoStatus::Pending),
+            blocked_reason: None,
+        },
+    )
+    .unwrap();
+    let reparent_err = tool
+        .execute_input(
+            session,
+            TodoInput::Update {
+                id: TodoItemId::new("open-root").unwrap(),
+                title: None,
+                status: None,
+                parent_id: FieldUpdate::Set(TodoItemId::new("done-parent").unwrap()),
+                group: FieldUpdate::Unchanged,
+                notes: FieldUpdate::Unchanged,
+                blocked_reason: FieldUpdate::Unchanged,
+            },
+        )
+        .expect_err("reparenting open item under completed parent must fail");
+    assert!(matches!(
+        reparent_err,
+        InteractError::InvalidTransition { .. }
+    ));
+
+    // 3. format_todo_output_text preserves true indentation at depths 2..=4 even for hidden items.
+    let mut parent_id = TodoItemId::new("open-root").unwrap();
+    for depth in 1..=MAX_TODO_DEPTH {
+        let next_id = TodoItemId::new(format!("deep-{depth}")).unwrap();
+        tool.execute_input(
+            session,
+            TodoInput::Add {
+                id: Some(next_id.clone()),
+                title: format!("Nested depth {depth}"),
+                parent_id: Some(parent_id),
+                group: None,
+                notes: None,
+                status: Some(TodoStatus::Pending),
+                blocked_reason: None,
+            },
+        )
+        .unwrap();
+        parent_id = next_id;
+    }
+
+    let output = tool
+        .execute(
+            make_invocation(session, json!({ "op": "list" })),
+            make_context(),
+        )
+        .await
+        .unwrap();
+    let details: TodoToolDetails = serde_json::from_value(output.details_json).unwrap();
+    assert!(details.hud.hidden_count > 0);
+    let Some(ContentBlock::Text { text }) = output.content_blocks.first() else {
+        panic!("expected text content block");
+    };
+    for depth in 2..=MAX_TODO_DEPTH {
+        let expected_prefix = format!(
+            "{}[ ] (deep-{depth}) Nested depth {depth}",
+            "  ".repeat(depth)
+        );
+        assert!(
+            text.lines().any(|line| line == expected_prefix),
+            "expected exact depth-{depth} indentation `{expected_prefix}` in:\n{text}"
+        );
+    }
 }

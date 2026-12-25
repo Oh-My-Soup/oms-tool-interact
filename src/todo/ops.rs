@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     error::InteractError,
-    redaction::{TextRedactor, truncate_utf8_bytes},
+    redaction::{REDACTED_MARKER, TextRedactor, truncate_utf8_bytes},
     todo::model::{
         AddTodoItem, FieldUpdate, MAX_TODO_BLOCKED_REASON_BYTES, MAX_TODO_DEPTH,
-        MAX_TODO_GROUP_BYTES, MAX_TODO_ITEMS_PER_SESSION, MAX_TODO_NOTES_BYTES,
+        MAX_TODO_GROUP_BYTES, MAX_TODO_ID_BYTES, MAX_TODO_ITEMS_PER_SESSION, MAX_TODO_NOTES_BYTES,
         MAX_TODO_TITLE_BYTES, TODO_SCHEMA_VERSION, TodoItem, TodoItemId, TodoListState, TodoStatus,
         UpdateTodoItem,
     },
@@ -75,8 +75,99 @@ impl TodoListState {
                     actual: depth,
                 });
             }
+            if item.status != TodoStatus::Completed {
+                if let Some(parent_id) = &item.parent_id {
+                    if let Some(&parent_idx) = index_by_id.get(parent_id) {
+                        if let Some(parent) = self.items.get(parent_idx) {
+                            if parent.status == TodoStatus::Completed {
+                                return Err(InteractError::InvalidTransition {
+                                    from: parent.status.as_str().to_owned(),
+                                    to: item.status.as_str().to_owned(),
+                                    reason: format!(
+                                        "cannot have {} child `{}` under completed parent `{}`; reopen parent first",
+                                        item.status, item.id, parent.id
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Return a copy of this checklist with every item's ID, parent link, title, group, notes,
+    /// and blocked reason re-redacted through `redactor` (`CS-55`).
+    pub(crate) fn redacted(&self, redactor: &TextRedactor) -> Self {
+        let mut used_ids = BTreeSet::new();
+        let mut id_map = BTreeMap::new();
+
+        // Reserve unchanged non-secret IDs first so secret redaction never renames them.
+        for item in &self.items {
+            let base = redact_todo_id(&item.id, redactor);
+            if base == item.id {
+                used_ids.insert(item.id.clone());
+                id_map.insert(item.id.clone(), item.id.clone());
+            }
+        }
+        for item in &self.items {
+            if id_map.contains_key(&item.id) {
+                continue;
+            }
+            let base = redact_todo_id(&item.id, redactor);
+            let unique = disambiguate_todo_id(&base, &used_ids);
+            used_ids.insert(unique.clone());
+            id_map.insert(item.id.clone(), unique);
+        }
+
+        let items =
+            self.items
+                .iter()
+                .map(|item| {
+                    let id = id_map
+                        .get(&item.id)
+                        .cloned()
+                        .unwrap_or_else(|| redact_todo_id(&item.id, redactor));
+                    let parent_id = item.parent_id.as_ref().map(|parent| {
+                        id_map
+                            .get(parent)
+                            .cloned()
+                            .unwrap_or_else(|| redact_todo_id(parent, redactor))
+                    });
+                    let title = redact_required_text(&item.title, MAX_TODO_TITLE_BYTES, redactor);
+                    let group = item
+                        .group
+                        .as_deref()
+                        .map(|raw| redact_required_text(raw, MAX_TODO_GROUP_BYTES, redactor));
+                    let notes = item.notes.as_deref().map(|raw| {
+                        truncate_utf8_bytes(&redactor.redact(raw), MAX_TODO_NOTES_BYTES)
+                    });
+                    let blocked_reason = item.blocked_reason.as_deref().map(|raw| {
+                        redact_required_text(raw, MAX_TODO_BLOCKED_REASON_BYTES, redactor)
+                    });
+                    TodoItem {
+                        id,
+                        title,
+                        status: item.status,
+                        parent_id,
+                        group,
+                        notes,
+                        blocked_reason,
+                        created_at_ms: item.created_at_ms,
+                        updated_at_ms: item.updated_at_ms,
+                        completed_at_ms: item.completed_at_ms,
+                    }
+                })
+                .collect();
+
+        Self {
+            schema_version: self.schema_version,
+            session_id: self.session_id,
+            revision: self.revision,
+            next_seq: self.next_seq,
+            items,
+        }
     }
 
     /// Add one validated task, applying secret redaction and bumping `revision` atomically.
@@ -94,17 +185,19 @@ impl TodoListState {
             });
         }
 
+        let mut candidate = self.clone();
         let item_id = match request.id {
             Some(explicit_id) => {
-                if self.find(&explicit_id).is_some() {
+                let safe_id = redact_todo_id(&explicit_id, redactor);
+                if candidate.find(&safe_id).is_some() {
                     return Err(InteractError::DuplicateId {
                         entity: "todo",
-                        id: explicit_id.to_string(),
+                        id: safe_id.to_string(),
                     });
                 }
-                explicit_id
+                safe_id
             }
-            None => self.allocate_next_id()?,
+            None => candidate.allocate_next_id()?,
         };
 
         let status = request.status.unwrap_or(TodoStatus::Pending);
@@ -150,7 +243,11 @@ impl TodoListState {
             None => None,
         };
 
-        if let Some(parent_id) = &request.parent_id {
+        let safe_parent_id = request
+            .parent_id
+            .as_ref()
+            .map(|parent_id| redact_todo_id(parent_id, redactor));
+        if let Some(parent_id) = &safe_parent_id {
             if parent_id == &item_id {
                 return Err(InteractError::InvalidTransition {
                     from: item_id.to_string(),
@@ -158,7 +255,7 @@ impl TodoListState {
                     reason: "a todo item cannot be its own parent".to_owned(),
                 });
             }
-            if self.find(parent_id).is_none() {
+            if candidate.find(parent_id).is_none() {
                 return Err(InteractError::NotFound {
                     entity: "parent todo",
                     id: parent_id.to_string(),
@@ -170,7 +267,7 @@ impl TodoListState {
             id: item_id,
             title,
             status,
-            parent_id: request.parent_id,
+            parent_id: safe_parent_id,
             group,
             notes,
             blocked_reason,
@@ -179,7 +276,6 @@ impl TodoListState {
             completed_at_ms: (status == TodoStatus::Completed).then_some(now_ms),
         };
 
-        let mut candidate = self.clone();
         candidate.items.push(item.clone());
         candidate.validate()?;
         candidate.bump_revision()?;
@@ -195,14 +291,15 @@ impl TodoListState {
         redactor: &TextRedactor,
     ) -> Result<TodoItem, InteractError> {
         let mut candidate = self.clone();
+        let target_id = redact_todo_id(&request.id, redactor);
         let Some(position) = candidate
             .items
             .iter()
-            .position(|existing| existing.id == request.id)
+            .position(|existing| existing.id == target_id)
         else {
             return Err(InteractError::NotFound {
                 entity: "todo",
-                id: request.id.to_string(),
+                id: target_id.to_string(),
             });
         };
 
@@ -221,7 +318,7 @@ impl TodoListState {
             }
             if target_status == TodoStatus::Completed {
                 let open_children = candidate
-                    .descendants_of(&request.id)
+                    .descendants_of(&target_id)
                     .into_iter()
                     .filter_map(|child_id| candidate.find(&child_id))
                     .filter(|child| child.status != TodoStatus::Completed)
@@ -231,34 +328,39 @@ impl TodoListState {
                         from: current_status.as_str().to_owned(),
                         to: target_status.as_str().to_owned(),
                         reason: format!(
-                            "cannot complete parent `{}` while {open_children} descendant task(s) remain open; complete children first or use op=complete with cascade=true",
-                            request.id
+                            "cannot complete parent `{target_id}` while {open_children} descendant task(s) remain open; complete children first or use op=complete with cascade=true"
                         ),
                     });
                 }
             }
         }
 
-        if let FieldUpdate::Set(ref new_parent) = request.parent_id {
-            if new_parent == &request.id {
-                return Err(InteractError::InvalidTransition {
-                    from: request.id.to_string(),
-                    to: new_parent.to_string(),
-                    reason: "a todo item cannot be its own parent".to_owned(),
-                });
+        let parent_update = match request.parent_id {
+            FieldUpdate::Unchanged => FieldUpdate::Unchanged,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(new_parent) => {
+                let safe_parent = redact_todo_id(&new_parent, redactor);
+                if safe_parent == target_id {
+                    return Err(InteractError::InvalidTransition {
+                        from: target_id.to_string(),
+                        to: safe_parent.to_string(),
+                        reason: "a todo item cannot be its own parent".to_owned(),
+                    });
+                }
+                if candidate.find(&safe_parent).is_none() {
+                    return Err(InteractError::NotFound {
+                        entity: "parent todo",
+                        id: safe_parent.to_string(),
+                    });
+                }
+                FieldUpdate::Set(safe_parent)
             }
-            if candidate.find(new_parent).is_none() {
-                return Err(InteractError::NotFound {
-                    entity: "parent todo",
-                    id: new_parent.to_string(),
-                });
-            }
-        }
+        };
 
         let Some(item) = candidate.items.get_mut(position) else {
             return Err(InteractError::NotFound {
                 entity: "todo",
-                id: request.id.to_string(),
+                id: target_id.to_string(),
             });
         };
 
@@ -281,7 +383,7 @@ impl TodoListState {
                 item.blocked_reason = None;
             }
         }
-        match request.parent_id {
+        match parent_update {
             FieldUpdate::Unchanged => {}
             FieldUpdate::Clear => item.parent_id = None,
             FieldUpdate::Set(new_parent) => item.parent_id = Some(new_parent),
@@ -615,4 +717,63 @@ fn sanitize_and_redact_optional(
     validate_optional_bounded(field, raw, max_bytes)?;
     let redacted = redactor.redact(raw);
     Ok(truncate_utf8_bytes(&redacted, max_bytes))
+}
+
+pub(crate) fn redact_todo_id(id: &TodoItemId, redactor: &TextRedactor) -> TodoItemId {
+    let redacted = redactor.redact(id.as_str());
+    if redacted == id.as_str() {
+        return id.clone();
+    }
+    let normalized = redacted.replace(REDACTED_MARKER, "REDACTED");
+    let mut cleaned = String::with_capacity(normalized.len().min(MAX_TODO_ID_BYTES));
+    for ch in normalized.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            ch
+        } else {
+            '_'
+        };
+        if cleaned.is_empty() && !mapped.is_ascii_alphanumeric() {
+            continue;
+        }
+        if cleaned.len().saturating_add(1) > MAX_TODO_ID_BYTES {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    if cleaned.is_empty() {
+        return TodoItemId::redacted_fallback();
+    }
+    TodoItemId::new(cleaned).unwrap_or_else(|_| TodoItemId::redacted_fallback())
+}
+
+fn disambiguate_todo_id(base: &TodoItemId, used_ids: &BTreeSet<TodoItemId>) -> TodoItemId {
+    if !used_ids.contains(base) {
+        return base.clone();
+    }
+    for suffix in 2usize..=MAX_TODO_ITEMS_PER_SESSION.saturating_add(2) {
+        let suffix_str = format!("-{suffix}");
+        let max_prefix = MAX_TODO_ID_BYTES.saturating_sub(suffix_str.len());
+        let prefix = truncate_utf8_bytes(base.as_str(), max_prefix);
+        let candidate_str = if prefix.is_empty() {
+            format!("REDACTED{suffix_str}")
+        } else {
+            format!("{prefix}{suffix_str}")
+        };
+        if let Ok(candidate) = TodoItemId::new(candidate_str) {
+            if !used_ids.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    base.clone()
+}
+
+fn redact_required_text(raw: &str, max_bytes: usize, redactor: &TextRedactor) -> String {
+    let redacted = redactor.redact(raw.trim());
+    let bounded = truncate_utf8_bytes(&redacted, max_bytes);
+    if bounded.trim().is_empty() {
+        REDACTED_MARKER.to_owned()
+    } else {
+        bounded
+    }
 }

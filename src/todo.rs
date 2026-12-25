@@ -9,7 +9,7 @@ pub mod model;
 mod ops;
 pub mod store;
 
-use std::{fmt, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fmt, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -20,6 +20,7 @@ use oms_sdk::{Clock, SdkError, SystemClock, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use self::ops::redact_todo_id;
 pub use self::{
     hud::{
         DEFAULT_TODO_HUD_VISIBLE_ITEMS, MAX_TODO_HUD_VISIBLE_ITEMS, TodoHudItem, TodoHudSnapshot,
@@ -36,7 +37,11 @@ pub use self::{
         TodoMutationOutcome, TodoStore, session_todo_file_name,
     },
 };
-use crate::{error::InteractError, redaction::TextRedactor};
+use crate::{
+    authorize_session_capabilities,
+    error::InteractError,
+    redaction::{TextRedactor, truncate_utf8_bytes},
+};
 
 /// Canonical OMS tool identifier for [`TodoTool`].
 pub const TODO_TOOL_ID: &str = "todo";
@@ -223,14 +228,16 @@ impl TodoTool {
         self
     }
 
-    /// Load the full canonical [`TodoListState`] for `session_id`.
+    /// Load the full canonical [`TodoListState`] for `session_id`, re-redacted through this tool's
+    /// [`TextRedactor`] (`CS-55`).
     pub fn load_state(&self, session_id: SessionId) -> Result<TodoListState, InteractError> {
-        self.store.load(session_id)
+        Ok(self.store.load(session_id)?.redacted(&self.redactor))
     }
 
-    /// Project the current TUI [`TodoHudSnapshot`] for `session_id`.
+    /// Project the current TUI [`TodoHudSnapshot`] for `session_id`, re-redacted through this
+    /// tool's [`TextRedactor`] (`CS-55`).
     pub fn hud_snapshot(&self, session_id: SessionId) -> Result<TodoHudSnapshot, InteractError> {
-        let state = self.store.load(session_id)?;
+        let state = self.load_state(session_id)?;
         Ok(project_todo_hud(&state, self.hud_visible_limit))
     }
 
@@ -240,6 +247,15 @@ impl TodoTool {
         session_id: SessionId,
         input: TodoInput,
     ) -> Result<TodoToolDetails, InteractError> {
+        self.execute_input_with_depths(session_id, input)
+            .map(|(details, _)| details)
+    }
+
+    fn execute_input_with_depths(
+        &self,
+        session_id: SessionId,
+        input: TodoInput,
+    ) -> Result<(TodoToolDetails, BTreeMap<TodoItemId, usize>), InteractError> {
         let now_ms = self.clock.now_unix_ms();
         match input {
             TodoInput::Add {
@@ -265,11 +281,14 @@ impl TodoTool {
                     now_ms,
                     &self.redactor,
                 )?;
+                let safe_state = state.redacted(&self.redactor);
                 let affected = match outcome {
-                    TodoMutationOutcome::Added(item) => vec![item.id],
+                    TodoMutationOutcome::Added(item) => {
+                        vec![redact_todo_id(&item.id, &self.redactor)]
+                    }
                     _ => Vec::new(),
                 };
-                Ok(self.build_details(TodoOp::Add, &state, None, affected, None))
+                Ok(self.build_details(TodoOp::Add, &safe_state, None, affected, None))
             }
             TodoInput::Update {
                 id,
@@ -294,48 +313,73 @@ impl TodoTool {
                     now_ms,
                     &self.redactor,
                 )?;
+                let safe_state = state.redacted(&self.redactor);
                 let affected = match outcome {
-                    TodoMutationOutcome::Updated(item) => vec![item.id],
+                    TodoMutationOutcome::Updated(item) => {
+                        vec![redact_todo_id(&item.id, &self.redactor)]
+                    }
                     _ => Vec::new(),
                 };
-                Ok(self.build_details(TodoOp::Update, &state, None, affected, None))
+                Ok(self.build_details(TodoOp::Update, &safe_state, None, affected, None))
             }
             TodoInput::Complete { id, cascade } => {
+                let safe_id = redact_todo_id(&id, &self.redactor);
                 let (state, outcome) = self.store.apply_mutation(
                     session_id,
-                    TodoMutation::Complete { id, cascade },
+                    TodoMutation::Complete {
+                        id: safe_id,
+                        cascade,
+                    },
                     now_ms,
                     &self.redactor,
                 )?;
+                let safe_state = state.redacted(&self.redactor);
                 let affected = match outcome {
-                    TodoMutationOutcome::Completed(ids) => ids,
+                    TodoMutationOutcome::Completed(ids) => ids
+                        .iter()
+                        .map(|item_id| redact_todo_id(item_id, &self.redactor))
+                        .collect(),
                     _ => Vec::new(),
                 };
-                Ok(self.build_details(TodoOp::Complete, &state, None, affected, None))
+                Ok(self.build_details(TodoOp::Complete, &safe_state, None, affected, None))
             }
             TodoInput::Remove { id, cascade } => {
+                let safe_id = redact_todo_id(&id, &self.redactor);
                 let (state, outcome) = self.store.apply_mutation(
                     session_id,
-                    TodoMutation::Remove { id, cascade },
+                    TodoMutation::Remove {
+                        id: safe_id,
+                        cascade,
+                    },
                     now_ms,
                     &self.redactor,
                 )?;
+                let safe_state = state.redacted(&self.redactor);
                 let affected = match outcome {
-                    TodoMutationOutcome::Removed(ids) => ids,
+                    TodoMutationOutcome::Removed(ids) => ids
+                        .iter()
+                        .map(|item_id| redact_todo_id(item_id, &self.redactor))
+                        .collect(),
                     _ => Vec::new(),
                 };
-                Ok(self.build_details(TodoOp::Remove, &state, None, affected, None))
+                Ok(self.build_details(TodoOp::Remove, &safe_state, None, affected, None))
             }
             TodoInput::List {
                 status,
                 group,
                 parent_id,
             } => {
-                let state = self.store.load(session_id)?;
+                let state = self.load_state(session_id)?;
+                let redacted_group = group.as_deref().map(|raw| {
+                    truncate_utf8_bytes(&self.redactor.redact(raw.trim()), MAX_TODO_GROUP_BYTES)
+                });
+                let safe_parent = parent_id
+                    .as_ref()
+                    .map(|raw| redact_todo_id(raw, &self.redactor));
                 let filter = ListFilter {
                     status,
-                    group,
-                    parent_id,
+                    group: redacted_group,
+                    parent_id: safe_parent,
                 };
                 Ok(self.build_details(TodoOp::List, &state, Some(&filter), Vec::new(), None))
             }
@@ -346,11 +390,12 @@ impl TodoTool {
                     now_ms,
                     &self.redactor,
                 )?;
+                let safe_state = state.redacted(&self.redactor);
                 let cleared = match outcome {
                     TodoMutationOutcome::Cleared(count) => Some(count),
                     _ => Some(0),
                 };
-                Ok(self.build_details(TodoOp::Clear, &state, None, Vec::new(), cleared))
+                Ok(self.build_details(TodoOp::Clear, &safe_state, None, Vec::new(), cleared))
             }
         }
     }
@@ -362,9 +407,13 @@ impl TodoTool {
         filter: Option<&ListFilter>,
         affected_ids: Vec<TodoItemId>,
         cleared_count: Option<usize>,
-    ) -> TodoToolDetails {
-        let items = state
-            .hierarchical_order()
+    ) -> (TodoToolDetails, BTreeMap<TodoItemId, usize>) {
+        let ordered = state.hierarchical_order();
+        let depth_by_id: BTreeMap<TodoItemId, usize> = ordered
+            .iter()
+            .map(|(depth, item)| (item.id.clone(), *depth))
+            .collect();
+        let items = ordered
             .into_iter()
             .map(|(_, item)| item)
             .filter(|item| match filter {
@@ -374,7 +423,7 @@ impl TodoTool {
             .cloned()
             .collect();
         let hud = project_todo_hud(state, self.hud_visible_limit);
-        TodoToolDetails {
+        let details = TodoToolDetails {
             op,
             session_id: state.session_id,
             revision: state.revision,
@@ -382,7 +431,8 @@ impl TodoTool {
             affected_ids,
             cleared_count,
             hud,
-        }
+        };
+        (details, depth_by_id)
     }
 }
 
@@ -414,18 +464,26 @@ impl Tool for TodoTool {
     }
 
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let op = arguments.get("op").and_then(Value::as_str);
-        if op == Some("list") {
-            Ok(vec![CapabilitySpec::SessionRead {
+        let input: TodoInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid todo arguments: {error}"))
+        })?;
+        match input {
+            TodoInput::List { .. } => Ok(vec![CapabilitySpec::SessionRead {
                 session_scope: None,
-            }])
-        } else {
-            Ok(self.descriptor().required_capabilities)
+            }]),
+            TodoInput::Add { .. }
+            | TodoInput::Update { .. }
+            | TodoInput::Complete { .. }
+            | TodoInput::Remove { .. }
+            | TodoInput::Clear {} => Ok(self.descriptor().required_capabilities),
         }
     }
 
     fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
-        if arguments.get("op").and_then(Value::as_str) == Some("list") {
+        if matches!(
+            serde_json::from_value::<TodoInput>(arguments.clone()),
+            Ok(TodoInput::List { .. })
+        ) {
             None
         } else {
             self.descriptor().conflict_footprint
@@ -451,8 +509,17 @@ impl Tool for TodoTool {
                 }
             })?;
 
-        let details = self.execute_input(invocation.session_id, input)?;
-        let summary_text = format_todo_output_text(&details);
+        let require_append = !matches!(input, TodoInput::List { .. });
+        authorize_session_capabilities(
+            TODO_TOOL_ID,
+            invocation.session_id,
+            &invocation.granted_capabilities,
+            require_append,
+        )?;
+
+        let (details, depth_by_id) =
+            self.execute_input_with_depths(invocation.session_id, input)?;
+        let summary_text = format_todo_output_text(&details, &depth_by_id);
         let details_json =
             serde_json::to_value(&details).map_err(|error| InteractError::Storage {
                 context: "serialize todo result",
@@ -521,7 +588,10 @@ impl ListFilter {
     }
 }
 
-fn format_todo_output_text(details: &TodoToolDetails) -> String {
+fn format_todo_output_text(
+    details: &TodoToolDetails,
+    depth_by_id: &BTreeMap<TodoItemId, usize>,
+) -> String {
     let mut lines = vec![format!("Todo HUD: {}", details.hud.summary_line)];
     if let Some(cleared) = details.cleared_count {
         lines.push(format!("Cleared {cleared} task(s)."));
@@ -530,13 +600,6 @@ fn format_todo_output_text(details: &TodoToolDetails) -> String {
         lines.push("No tasks.".to_owned());
         return lines.join("\n");
     }
-
-    let depth_by_id: std::collections::BTreeMap<&TodoItemId, usize> = details
-        .hud
-        .visible_items
-        .iter()
-        .map(|row| (&row.id, row.depth))
-        .collect();
 
     for item in &details.items {
         let depth = depth_by_id
