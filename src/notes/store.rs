@@ -17,7 +17,10 @@ use oms_contracts::{ContractError, MAX_SESSION_NOTES, SessionId, SessionNote, Se
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use serde::{Deserialize, Serialize};
 
-use crate::error::InteractError;
+use crate::{
+    error::InteractError,
+    notes::{validate_note_body_terminal_non_blank, validate_note_id_terminal_safe},
+};
 
 /// Current on-disk schema version for persisted session note snapshots.
 pub const NOTES_SCHEMA_VERSION: u32 = 1;
@@ -109,7 +112,7 @@ impl SessionNotesBackend for InMemoryNotesBackend {
         session_id: SessionId,
         note: SessionNote,
     ) -> Result<SessionNote, InteractError> {
-        note.validate()?;
+        validate_session_note(&note)?;
         let mut guard = self.sessions.lock().map_err(|_| InteractError::Storage {
             context: "lock in-memory notes store",
             reason: "store mutex poisoned".to_owned(),
@@ -334,7 +337,7 @@ impl SessionNotesBackend for ConfinedFileNotesBackend {
         session_id: SessionId,
         note: SessionNote,
     ) -> Result<SessionNote, InteractError> {
-        note.validate()?;
+        validate_session_note(&note)?;
         let _guard = self.write_lock.lock().map_err(|_| InteractError::Storage {
             context: "lock file notes store",
             reason: "store mutex poisoned".to_owned(),
@@ -432,6 +435,13 @@ impl SessionNotesBackend for ConfinedFileNotesBackend {
     }
 }
 
+fn validate_session_note(note: &SessionNote) -> Result<(), InteractError> {
+    note.validate()?;
+    validate_note_id_terminal_safe(&note.id)?;
+    validate_note_body_terminal_non_blank(&note.body)?;
+    Ok(())
+}
+
 fn validate_note_collection(notes: &[SessionNote]) -> Result<(), InteractError> {
     if notes.len() > MAX_SESSION_NOTES {
         return Err(InteractError::Contract(
@@ -444,7 +454,7 @@ fn validate_note_collection(notes: &[SessionNote]) -> Result<(), InteractError> 
     }
     let mut seen_ids = BTreeSet::new();
     for note in notes {
-        note.validate()?;
+        validate_session_note(note)?;
         if !seen_ids.insert(note.id.as_str()) {
             return Err(InteractError::DuplicateId {
                 entity: "session_note",

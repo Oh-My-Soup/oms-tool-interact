@@ -61,55 +61,77 @@ impl TextRedactor {
 
     /// Redact all registered secret literals (longest-first with overlapping span merging) and
     /// generic secret patterns from `input`.
+    ///
+    /// Literal and generic redaction spans are computed against the original `input` and merged
+    /// before substitution so registering a literal can never weaken generic redaction (`CS-55`).
     pub fn redact(&self, input: &str) -> String {
-        if self.literals.is_empty() {
-            return scrub_generic_secret_patterns(input);
+        let mut spans = collect_generic_secret_spans(input);
+        if !self.literals.is_empty() {
+            collect_literal_spans(input, &self.literals, &mut spans);
         }
-        let mut after_literals = String::with_capacity(input.len());
-        let mut index = 0usize;
-        let mut active_end: Option<usize> = None;
-
-        while index < input.len() {
-            let Some(tail) = input.get(index..) else {
-                break;
-            };
-            // `self.literals` is sorted longest-first, so the first match at `index` is the
-            // longest matching secret starting here.
-            if let Some(matched) = self
-                .literals
-                .iter()
-                .find(|literal| tail.starts_with(literal.as_str()))
-            {
-                let end = index.saturating_add(matched.len());
-                active_end = Some(active_end.map_or(end, |prev| prev.max(end)));
-            }
-            let Some(ch) = tail.chars().next() else {
-                break;
-            };
-            let next_index = index.saturating_add(ch.len_utf8());
-            match active_end {
-                Some(end) => {
-                    if next_index >= end {
-                        after_literals.push_str(REDACTED_MARKER);
-                        active_end = None;
-                    }
-                }
-                None => after_literals.push(ch),
-            }
-            index = next_index;
-        }
-        if active_end.is_some() {
-            after_literals.push_str(REDACTED_MARKER);
-        }
-
-        scrub_generic_secret_patterns(&after_literals)
+        apply_redaction_spans(input, &mut spans)
     }
 }
 
 /// Scrub PEM private keys, `Bearer`/`Basic` credentials, sensitive key/value assignments,
 /// and well-known API/cloud token prefixes from `input` (`CS-55`).
 pub fn scrub_generic_secret_patterns(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+    let mut spans = collect_generic_secret_spans(input);
+    apply_redaction_spans(input, &mut spans)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RedactionSpan {
+    start: usize,
+    end: usize,
+}
+
+fn collect_literal_spans(input: &str, literals: &[String], spans: &mut Vec<RedactionSpan>) {
+    let mut index = 0usize;
+    let mut active: Option<RedactionSpan> = None;
+
+    while index < input.len() {
+        let Some(tail) = input.get(index..) else {
+            break;
+        };
+        // `literals` is sorted longest-first, so the first match at `index` is the
+        // longest matching secret starting here.
+        if let Some(matched) = literals
+            .iter()
+            .find(|literal| tail.starts_with(literal.as_str()))
+        {
+            let end = index.saturating_add(matched.len());
+            if end <= input.len() {
+                match active {
+                    Some(prev) if index <= prev.end => {
+                        active = Some(RedactionSpan {
+                            start: prev.start,
+                            end: prev.end.max(end),
+                        });
+                    }
+                    Some(prev) => {
+                        spans.push(prev);
+                        active = Some(RedactionSpan { start: index, end });
+                    }
+                    None => {
+                        active = Some(RedactionSpan { start: index, end });
+                    }
+                }
+            }
+        }
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
+        index = index.saturating_add(ch.len_utf8());
+    }
+
+    if let Some(last) = active {
+        spans.push(last);
+    }
+}
+
+fn collect_generic_secret_spans(input: &str) -> Vec<RedactionSpan> {
+    let mut spans = Vec::new();
     let bytes = input.as_bytes();
     let mut index = 0usize;
 
@@ -119,38 +141,93 @@ pub fn scrub_generic_secret_patterns(input: &str) -> String {
         };
 
         if let Some(consumed) = match_pem_block(tail) {
-            output.push_str(REDACTED_MARKER);
-            index = index.saturating_add(consumed);
+            let end = index.saturating_add(consumed);
+            if end > index && end <= input.len() {
+                spans.push(RedactionSpan { start: index, end });
+            }
+            index = end;
             continue;
         }
         if let Some((prefix_len, total_len)) = match_sensitive_assignment(input, index) {
-            if let Some(prefix) = tail.get(..prefix_len) {
-                output.push_str(prefix);
+            let start = index.saturating_add(prefix_len);
+            let end = index.saturating_add(total_len);
+            if end > start && end <= input.len() {
+                spans.push(RedactionSpan { start, end });
             }
-            output.push_str(REDACTED_MARKER);
-            index = index.saturating_add(total_len);
+            index = end;
             continue;
         }
         if let Some((prefix_len, total_len)) = match_auth_scheme(input, index) {
-            if let Some(prefix) = tail.get(..prefix_len) {
-                output.push_str(prefix);
+            let start = index.saturating_add(prefix_len);
+            let end = index.saturating_add(total_len);
+            if end > start && end <= input.len() {
+                spans.push(RedactionSpan { start, end });
             }
-            output.push_str(REDACTED_MARKER);
-            index = index.saturating_add(total_len);
+            index = end;
             continue;
         }
         if let Some(consumed) = match_known_token_prefix(input, index) {
-            output.push_str(REDACTED_MARKER);
-            index = index.saturating_add(consumed);
+            let end = index.saturating_add(consumed);
+            if end > index && end <= input.len() {
+                spans.push(RedactionSpan { start: index, end });
+            }
+            index = end;
             continue;
         }
 
         if let Some(ch) = tail.chars().next() {
-            output.push(ch);
             index = index.saturating_add(ch.len_utf8());
         } else {
             break;
         }
+    }
+    spans
+}
+
+fn apply_redaction_spans(input: &str, spans: &mut [RedactionSpan]) -> String {
+    if spans.is_empty() {
+        return input.to_owned();
+    }
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
+
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut current: Option<RedactionSpan> = None;
+
+    for &span in spans.iter() {
+        if span.start >= span.end || span.end > input.len() {
+            continue;
+        }
+        match current {
+            Some(active) if span.start <= active.end => {
+                current = Some(RedactionSpan {
+                    start: active.start,
+                    end: active.end.max(span.end),
+                });
+            }
+            Some(active) => {
+                if let Some(segment) = input.get(cursor..active.start) {
+                    output.push_str(segment);
+                }
+                output.push_str(REDACTED_MARKER);
+                cursor = active.end;
+                current = Some(span);
+            }
+            None => {
+                current = Some(span);
+            }
+        }
+    }
+
+    if let Some(active) = current {
+        if let Some(segment) = input.get(cursor..active.start) {
+            output.push_str(segment);
+        }
+        output.push_str(REDACTED_MARKER);
+        cursor = active.end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        output.push_str(tail);
     }
     output
 }
@@ -282,8 +359,24 @@ fn match_auth_scheme(input: &str, index: usize) -> Option<(usize, usize)> {
     let tail = input.get(index..)?;
     let parsed = parse_auth_scheme_prefix(tail)?;
     let token_tail = tail.get(parsed.token_start..)?;
-    if token_tail.starts_with(REDACTED_MARKER) {
-        return None;
+    if let Some(after_marker) = token_tail.strip_prefix(REDACTED_MARKER) {
+        let extra_len = match parsed.quote {
+            Some(style) => take_quoted_value_len(after_marker, style),
+            None => after_marker
+                .bytes()
+                .take_while(|&byte| is_token_byte(byte))
+                .count(),
+        };
+        if extra_len == 0 {
+            return None;
+        }
+        return Some((
+            parsed.token_start,
+            parsed
+                .token_start
+                .saturating_add(REDACTED_MARKER.len())
+                .saturating_add(extra_len),
+        ));
     }
     let token_len = match parsed.quote {
         Some(style) => take_quoted_value_len(token_tail, style),
@@ -575,11 +668,24 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
     };
     let val_start = cursor;
     let val_tail = tail.get(val_start..)?;
-    if val_tail.starts_with(REDACTED_MARKER) {
-        return None;
+    let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
+    if let Some(after_marker) = val_tail.strip_prefix(REDACTED_MARKER) {
+        let extra_len = match val_quote {
+            Some(style) => take_quoted_value_len(after_marker, style),
+            None if is_auth_header => take_auth_header_value_len(after_marker),
+            None => take_unquoted_assignment_len(after_marker),
+        };
+        if extra_len == 0 {
+            return None;
+        }
+        return Some((
+            val_start,
+            val_start
+                .saturating_add(REDACTED_MARKER.len())
+                .saturating_add(extra_len),
+        ));
     }
 
-    let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
     let val_len = match val_quote {
         Some(style) => take_quoted_value_len(val_tail, style),
         None if is_auth_header => take_auth_header_value_len(val_tail),

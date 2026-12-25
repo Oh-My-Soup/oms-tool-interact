@@ -280,7 +280,7 @@ impl AskPromptRunner<'_> {
                         .prompt_custom_other(&spec.id, &prompt_text, spec.required)
                         .await?;
                     return Ok(AskAnswer::Select {
-                        label: custom_text.clone(),
+                        label: sanitize_single_line(&custom_text),
                         value: custom_text,
                         custom: true,
                         note: None,
@@ -302,7 +302,7 @@ impl AskPromptRunner<'_> {
                         .prompt_custom_other(&spec.id, &prompt_text, spec.required)
                         .await?;
                     return Ok(AskAnswer::Select {
-                        label: custom_text.clone(),
+                        label: sanitize_single_line(&custom_text),
                         value: custom_text,
                         custom: true,
                         note,
@@ -495,7 +495,7 @@ impl AskPromptRunner<'_> {
             HostUiResponse::InputProvided { value, .. } => {
                 validate_input_provided_raw("other.answer", &value)?;
                 let trimmed = value.trim().to_owned();
-                if required && trimmed.is_empty() {
+                if required && sanitize_terminal_text(&trimmed).trim().is_empty() {
                     return Err(InteractError::InvalidInput {
                         field: "other.answer",
                         reason: format!("custom answer for `{field_id}` must not be empty"),
@@ -615,6 +615,12 @@ impl AskPromptRunner<'_> {
                     other_note = Some(note_text);
                 }
             } else if spec.allow_other && custom_other.is_none() && !needs_custom_other_prompt {
+                if sanitize_terminal_text(clean_token).trim().is_empty() {
+                    return Err(InteractError::InvalidInput {
+                        field: "multi_select.answer",
+                        reason: format!("custom answer for `{}` must not be empty", spec.id),
+                    });
+                }
                 custom_other = Some(clean_token.to_owned());
                 if let Some(note_text) = maybe_note {
                     notes.push(OptionNote {
@@ -711,7 +717,7 @@ pub(super) fn format_ask_result_text(result: &AskResult) -> String {
     for (field_id, answer) in &result.answers {
         match answer {
             AskAnswer::Text { value } => {
-                lines.push(format!("- {field_id}: {value}"));
+                lines.push(format!("- {field_id}: {}", sanitize_single_line(value)));
             }
             AskAnswer::Select {
                 value,
@@ -719,12 +725,19 @@ pub(super) fn format_ask_result_text(result: &AskResult) -> String {
                 custom,
                 note,
             } => {
+                let safe_value = sanitize_single_line(value);
+                let safe_label = sanitize_single_line(label);
                 let custom_tag = if *custom { " [custom]" } else { "" };
-                let note_tag = note
-                    .as_deref()
-                    .map_or_else(String::new, |text| format!(" (note: {text})"));
+                let note_tag = note.as_deref().map_or_else(String::new, |text| {
+                    let safe_note = sanitize_single_line(text);
+                    if safe_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (note: {safe_note})")
+                    }
+                });
                 lines.push(format!(
-                    "- {field_id}: {value} ({label}){custom_tag}{note_tag}"
+                    "- {field_id}: {safe_value} ({safe_label}){custom_tag}{note_tag}"
                 ));
             }
             AskAnswer::MultiSelect {
@@ -733,9 +746,10 @@ pub(super) fn format_ask_result_text(result: &AskResult) -> String {
                 notes,
                 ..
             } => {
-                let mut entries: Vec<String> = values.clone();
+                let mut entries: Vec<String> =
+                    values.iter().map(|val| sanitize_single_line(val)).collect();
                 if let Some(other) = custom {
-                    entries.push(format!("{other} [custom]"));
+                    entries.push(format!("{} [custom]", sanitize_single_line(other)));
                 }
                 let joined = if entries.is_empty() {
                     "(none)".to_owned()
@@ -744,11 +758,18 @@ pub(super) fn format_ask_result_text(result: &AskResult) -> String {
                 };
                 lines.push(format!("- {field_id}: [{joined}]"));
                 for note in notes {
-                    lines.push(format!("  note ({}): {}", note.choice, note.note));
+                    lines.push(format!(
+                        "  note ({}): {}",
+                        sanitize_single_line(&note.choice),
+                        sanitize_single_line(&note.note)
+                    ));
                 }
             }
             AskAnswer::Confirm { confirmed, label } => {
-                lines.push(format!("- {field_id}: {confirmed} ({label})"));
+                lines.push(format!(
+                    "- {field_id}: {confirmed} ({})",
+                    sanitize_single_line(label)
+                ));
             }
         }
     }
@@ -764,7 +785,7 @@ fn validate_text_answer(spec: &TextFieldSpec, value: &str) -> Result<(), String>
     if value.bytes().any(|byte| byte == 0) {
         return Err("answer must not contain NUL bytes".to_owned());
     }
-    if spec.required && value.trim().is_empty() {
+    if spec.required && sanitize_terminal_text(value).trim().is_empty() {
         return Err("a non-empty answer is required".to_owned());
     }
     let char_count = value.chars().count();

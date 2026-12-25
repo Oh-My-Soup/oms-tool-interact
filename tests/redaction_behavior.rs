@@ -154,3 +154,127 @@ fn redaction_scrubs_unquoted_bearer_and_basic_credentials_behind_non_authorizati
         "X-Auth-Token: [REDACTED] \nNext: ok"
     );
 }
+
+#[test]
+fn redaction_merges_registered_literals_with_generic_patterns_without_leaking_suffixes() {
+    let literal = "sharedlit1";
+    let key_literal = "my_secret_key";
+    let redactor = TextRedactor::new()
+        .with_literal(literal)
+        .with_literal(key_literal);
+
+    let cases = [
+        // (a) Registered literal matches prefix of sensitive assignment, Authorization, or Bearer/Basic.
+        (
+            format!("api_key={literal}-live-987654321"),
+            "api_key=[REDACTED]",
+            "live-987654321",
+        ),
+        (
+            format!("password=\"{literal}-admin-2026\""),
+            "password=\"[REDACTED]\"",
+            "admin-2026",
+        ),
+        (
+            format!(r#"{{\"password\": \"{literal}-escaped-2026\"}}"#),
+            r#"{\"password\": \"[REDACTED]\"}"#,
+            "escaped-2026",
+        ),
+        (
+            format!("Authorization: {literal}-full-token\nNext: ok"),
+            "Authorization: [REDACTED]\nNext: ok",
+            "full-token",
+        ),
+        (
+            format!("Proxy-Authorization: Bearer {literal}.eyJpayload.sig12345"),
+            "Proxy-Authorization: [REDACTED]",
+            "eyJpayload",
+        ),
+        (
+            format!("Bearer {literal}.eyJpayload.sig12345"),
+            "Bearer [REDACTED]",
+            "sig12345",
+        ),
+        (
+            format!("Basic \"{literal}:supersecret2026\""),
+            "Basic \"[REDACTED]\"",
+            "supersecret2026",
+        ),
+        // (b) Registered literal matches middle substring of unquoted assignment or auth header.
+        (
+            format!("token=pre-{literal}-tail-9999, ok=true"),
+            "token=[REDACTED], ok=true",
+            "tail-9999",
+        ),
+        (
+            format!("X-Auth-Token: Bearer pre-{literal}-tail-9999 — done"),
+            "X-Auth-Token: [REDACTED] — done",
+            "tail-9999",
+        ),
+        (
+            format!("Authorization: Custom pre-{literal}-tail-8888"),
+            "Authorization: [REDACTED]",
+            "tail-8888",
+        ),
+        // (c) Registered literal matches substring inside known API/cloud token prefix.
+        (
+            format!("sk-proj-{literal}-9876543210abcdef"),
+            "[REDACTED]",
+            "9876543210abcdef",
+        ),
+        (
+            format!("ghp_{literal}9876543210"),
+            "[REDACTED]",
+            "9876543210",
+        ),
+        (format!("AKIA{literal}12345678"), "[REDACTED]", "12345678"),
+        // Literal matching key name must not blind generic value detection.
+        (
+            format!("{key_literal}=actual_secret_val_4321"),
+            "[REDACTED]=[REDACTED]",
+            "actual_secret_val_4321",
+        ),
+    ];
+
+    for (input, expected, leaked_suffix) in cases {
+        let scrubbed = redactor.redact(&input);
+        assert_eq!(scrubbed, expected, "input: {input}");
+        assert!(
+            !scrubbed.contains(literal),
+            "leaked registered literal for: {input}"
+        );
+        assert!(
+            !scrubbed.contains(leaked_suffix),
+            "leaked unredacted suffix `{leaked_suffix}` for: {input}"
+        );
+        assert!(
+            !scrubbed.contains("]]"),
+            "left stray closing bracket for: {input} -> {scrubbed}"
+        );
+        assert_eq!(
+            redactor.redact(&scrubbed),
+            scrubbed,
+            "redaction must be idempotent for: {scrubbed}"
+        );
+    }
+
+    // Generic scrubbing alone must also consume suffixes appended after an existing [REDACTED]
+    // marker while remaining idempotent on already-redacted values.
+    let pre_redacted_cases = [
+        ("api_key=[REDACTED]-live-987654321", "api_key=[REDACTED]"),
+        (
+            "password=\"[REDACTED]-admin-2026\"",
+            "password=\"[REDACTED]\"",
+        ),
+        (
+            "Authorization: [REDACTED]-full-token",
+            "Authorization: [REDACTED]",
+        ),
+        ("Bearer [REDACTED].eyJpayload.sig12345", "Bearer [REDACTED]"),
+    ];
+    for (input, expected) in pre_redacted_cases {
+        let scrubbed = scrub_generic_secret_patterns(input);
+        assert_eq!(scrubbed, expected, "input: {input}");
+        assert_eq!(scrub_generic_secret_patterns(&scrubbed), scrubbed);
+    }
+}

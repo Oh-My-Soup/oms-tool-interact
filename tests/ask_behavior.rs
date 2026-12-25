@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BranchId, HostUiRequest, HostUiResponse, LogicalCallId, SessionId, ToolInvocation, TurnId,
+    BranchId, ContentBlock, HostUiRequest, HostUiResponse, LogicalCallId, SessionId,
+    ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
@@ -1326,4 +1327,364 @@ async fn ask_execute_cancels_while_waiting_for_earlier_settled() {
         matches!(&err, SdkError::Cancelled(msg) if msg.contains("earlier calls")),
         "expected Cancelled while awaiting earlier_settled, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn ask_sanitizes_answer_content_blocks_and_rejects_control_only_required_and_other_answers() {
+    // 1. Verify ToolOutput::content_blocks sanitizes Text::value, Select::value/label/note
+    // (including model-supplied AskChoice::value and custom Other), MultiSelect::{values,
+    // custom, notes[i].choice, notes[i].note}, and Confirm::label.
+    let (bridge, mut handle) = ChannelHostUiBridge::pair(8);
+    let tool = AskTool::new(Arc::new(bridge));
+    let form_args = json!({
+        "kind": "form",
+        "title": "Sanitized \x1b[31mForm\x1b[0m",
+        "fields": [
+            {
+                "kind": "text",
+                "id": "summary",
+                "prompt": "Summary?"
+            },
+            {
+                "kind": "select",
+                "id": "mode",
+                "prompt": "Pick mode",
+                "choices": [
+                    {
+                        "value": "fast\x1b[31m-mode\x1b[0m\u{202E}\n- spoof: yes",
+                        "label": "Fast \x1b]0;label\x07Mode"
+                    }
+                ]
+            },
+            {
+                "kind": "select",
+                "id": "custom_pick",
+                "prompt": "Pick or type",
+                "allow_other": true,
+                "choices": [
+                    { "value": "default", "label": "Default" }
+                ]
+            },
+            {
+                "kind": "multi_select",
+                "id": "targets",
+                "prompt": "Pick targets",
+                "allow_other": true,
+                "choices": [
+                    {
+                        "value": "lint\x1b[33m-job\x1b[0m\u{2066}",
+                        "label": "Lint"
+                    }
+                ]
+            }
+        ]
+    });
+
+    let responder = tokio::spawn(async move {
+        // Text answer with ANSI/OSC/bidi + embedded newline attempt.
+        let req_text = handle.next_request().await.unwrap();
+        let id_text = oms_tool_interact::request_id_of(req_text.request()).to_owned();
+        req_text
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_text,
+                value: "Release \x1b[31mOK\x1b[0m\u{202E}\n- forged: true".to_owned(),
+            })
+            .unwrap();
+
+        // Select answer choosing model-supplied choice whose value contains ESC/bidi/newline.
+        let req_select = handle.next_request().await.unwrap();
+        let id_select = oms_tool_interact::request_id_of(req_select.request()).to_owned();
+        req_select
+            .respond(HostUiResponse::OptionSelected {
+                request_id: id_select,
+                index: 0,
+            })
+            .unwrap();
+
+        // Select custom "Other" answer containing ANSI/OSC/bidi.
+        let req_custom = handle.next_request().await.unwrap();
+        let id_custom = oms_tool_interact::request_id_of(req_custom.request()).to_owned();
+        req_custom
+            .respond(HostUiResponse::OptionSelected {
+                request_id: id_custom,
+                index: 1,
+            })
+            .unwrap();
+        let req_custom_input = handle.next_request().await.unwrap();
+        let id_custom_input =
+            oms_tool_interact::request_id_of(req_custom_input.request()).to_owned();
+        req_custom_input
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_custom_input,
+                value: "custom\x1b]0;spoof\x07\u{009B}31m-val".to_owned(),
+            })
+            .unwrap();
+
+        // MultiSelect with model-supplied ANSI value + note AND custom ANSI entry + note.
+        let req_multi = handle.next_request().await.unwrap();
+        let id_multi = oms_tool_interact::request_id_of(req_multi.request()).to_owned();
+        req_multi
+            .respond(HostUiResponse::InputProvided {
+                request_id: id_multi,
+                value:
+                    "[ ] Lint (note: run\x1b[31m strict\x1b[0m), extra\u{202E}\x1b[32m-target\x1b[0m (note: nightly)"
+                        .to_owned(),
+            })
+            .unwrap();
+    });
+
+    let output = tool
+        .execute(
+            make_invocation(form_args),
+            make_context(CancelSignal::never()),
+        )
+        .await
+        .expect("form with printable sanitized answers must succeed");
+    responder.await.unwrap();
+
+    let Some(ContentBlock::Text { text }) = output.content_blocks.first() else {
+        panic!("expected text content block");
+    };
+    assert!(!text.contains('\x1b'), "content block leaked ESC: {text:?}");
+    assert!(!text.contains('\x07'), "content block leaked BEL: {text:?}");
+    assert!(
+        !text.contains('\u{009B}'),
+        "content block leaked C1 CSI: {text:?}"
+    );
+    assert!(
+        !text.contains('\u{202E}'),
+        "content block leaked RLO: {text:?}"
+    );
+    assert!(
+        !text.contains('\u{2066}'),
+        "content block leaked LRI: {text:?}"
+    );
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "User answered form \"Sanitized Form\":",
+            "- custom_pick: custom-val (custom-val) [custom]",
+            "- mode: fast-mode - spoof: yes (Fast Mode)",
+            "- summary: Release OK - forged: true",
+            "- targets: [lint-job, extra-target [custom]]",
+            "  note (lint-job): run strict",
+            "  note (extra-target): nightly",
+        ]
+    );
+
+    // 2. ANSI/OSC/C1/bidi-only blank answers must fail closed for required text prompts.
+    for blank_control in [
+        "\x1b[31m   \x1b[0m",
+        "\x1b]0;spoofed\x07",
+        "\u{009B}31m\t\n",
+        "\u{202E}\u{2066}   \u{2069}",
+    ] {
+        let (bridge_text, mut handle_text) = ChannelHostUiBridge::pair(2);
+        let text_tool = AskTool::new(Arc::new(bridge_text)).with_config(AskConfig {
+            max_text_retries: 2,
+            ..AskConfig::default()
+        });
+        let payload = blank_control.to_owned();
+        let task = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let req = handle_text.next_request().await.unwrap();
+                let req_id = oms_tool_interact::request_id_of(req.request()).to_owned();
+                if attempt == 1 {
+                    if let HostUiRequest::PromptInput { prompt, .. } = req.request() {
+                        assert!(prompt.contains("non-empty answer is required"));
+                    }
+                }
+                req.respond(HostUiResponse::InputProvided {
+                    request_id: req_id,
+                    value: payload.clone(),
+                })
+                .unwrap();
+            }
+        });
+        let err = text_tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(10),
+                AskInput::Text {
+                    id: None,
+                    prompt: "Required name?".to_owned(),
+                    placeholder: None,
+                    default_value: None,
+                    required: true,
+                    min_length: None,
+                    max_length: None,
+                    timeout_ms: None,
+                },
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("control-only blank required text answer must fail closed");
+        task.await.unwrap();
+        assert!(matches!(
+            err,
+            InteractError::InvalidInput {
+                field: "text.answer",
+                ..
+            }
+        ));
+    }
+
+    // 3. ANSI/OSC/C1/bidi-only blank answers must fail closed for Select "Other" (required: true)
+    // and MultiSelect "Other" (both follow-up prompt and inline custom InputProvided).
+    for blank_control in [
+        "\x1b[31m   \x1b[0m",
+        "\x1b]0;hidden\x07",
+        "\u{202E}\u{2066}\u{2069}",
+    ] {
+        // Select -> Other -> blank control
+        let (bridge_sel, mut handle_sel) = ChannelHostUiBridge::pair(4);
+        let sel_tool = AskTool::new(Arc::new(bridge_sel));
+        let payload = blank_control.to_owned();
+        let sel_task = tokio::spawn(async move {
+            let pick = handle_sel.next_request().await.unwrap();
+            let pick_id = oms_tool_interact::request_id_of(pick.request()).to_owned();
+            pick.respond(HostUiResponse::OptionSelected {
+                request_id: pick_id,
+                index: 1,
+            })
+            .unwrap();
+
+            let other = handle_sel.next_request().await.unwrap();
+            let other_id = oms_tool_interact::request_id_of(other.request()).to_owned();
+            other
+                .respond(HostUiResponse::InputProvided {
+                    request_id: other_id,
+                    value: payload,
+                })
+                .unwrap();
+        });
+        let sel_err = sel_tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(11),
+                AskInput::Select {
+                    id: None,
+                    prompt: "Choose".to_owned(),
+                    choices: vec![AskChoice {
+                        value: "a".to_owned(),
+                        label: "A".to_owned(),
+                        description: None,
+                    }],
+                    default_value: None,
+                    allow_other: true,
+                    required: true,
+                    timeout_ms: None,
+                },
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("control-only blank Select Other answer must fail closed");
+        sel_task.await.unwrap();
+        assert!(matches!(
+            sel_err,
+            InteractError::InvalidInput {
+                field: "other.answer",
+                ..
+            }
+        ));
+
+        // MultiSelect -> toggle "Other" -> follow-up prompt with control-only blank value
+        let (bridge_ms_prompt, mut handle_ms_prompt) = ChannelHostUiBridge::pair(4);
+        let ms_prompt_tool = AskTool::new(Arc::new(bridge_ms_prompt));
+        let ms_prompt_payload = blank_control.to_owned();
+        let ms_prompt_task = tokio::spawn(async move {
+            let pick = handle_ms_prompt.next_request().await.unwrap();
+            let pick_id = oms_tool_interact::request_id_of(pick.request()).to_owned();
+            pick.respond(HostUiResponse::OptionSelected {
+                request_id: pick_id,
+                index: 1,
+            })
+            .unwrap();
+
+            let other = handle_ms_prompt.next_request().await.unwrap();
+            let other_id = oms_tool_interact::request_id_of(other.request()).to_owned();
+            other
+                .respond(HostUiResponse::InputProvided {
+                    request_id: other_id,
+                    value: ms_prompt_payload,
+                })
+                .unwrap();
+        });
+        let ms_prompt_err = ms_prompt_tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(13),
+                AskInput::MultiSelect {
+                    id: None,
+                    prompt: "Targets".to_owned(),
+                    choices: vec![AskChoice {
+                        value: "a".to_owned(),
+                        label: "A".to_owned(),
+                        description: None,
+                    }],
+                    default_values: Vec::new(),
+                    min_selections: Some(1),
+                    max_selections: None,
+                    allow_other: true,
+                    timeout_ms: None,
+                },
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("control-only blank MultiSelect Other follow-up must fail closed");
+        ms_prompt_task.await.unwrap();
+        assert!(matches!(
+            ms_prompt_err,
+            InteractError::InvalidInput {
+                field: "other.answer",
+                ..
+            }
+        ));
+
+        // MultiSelect -> inline custom Other with control-only blank value
+        let (bridge_ms, mut handle_ms) = ChannelHostUiBridge::pair(4);
+        let ms_tool = AskTool::new(Arc::new(bridge_ms));
+        let ms_payload = blank_control.to_owned();
+        let ms_task = tokio::spawn(async move {
+            let req = handle_ms.next_request().await.unwrap();
+            let req_id = oms_tool_interact::request_id_of(req.request()).to_owned();
+            req.respond(HostUiResponse::InputProvided {
+                request_id: req_id,
+                value: ms_payload,
+            })
+            .unwrap();
+        });
+        let ms_err = ms_tool
+            .ask_structured(
+                SessionId::new(1),
+                LogicalCallId::new(12),
+                AskInput::MultiSelect {
+                    id: None,
+                    prompt: "Targets".to_owned(),
+                    choices: vec![AskChoice {
+                        value: "a".to_owned(),
+                        label: "A".to_owned(),
+                        description: None,
+                    }],
+                    default_values: Vec::new(),
+                    min_selections: Some(1),
+                    max_selections: None,
+                    allow_other: true,
+                    timeout_ms: None,
+                },
+                CancelSignal::never(),
+            )
+            .await
+            .expect_err("control-only blank inline MultiSelect Other must fail closed");
+        ms_task.await.unwrap();
+        assert!(matches!(
+            ms_err,
+            InteractError::InvalidInput {
+                field: "multi_select.answer",
+                ..
+            }
+        ));
+    }
 }

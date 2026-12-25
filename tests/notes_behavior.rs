@@ -3,18 +3,20 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use oms_contracts::{
-    BranchId, CapabilitySpec, ContractError, LogicalCallId, MAX_SESSION_NOTE_BODY_BYTES,
-    MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId, ToolInvocation, TurnId,
+    BranchId, CapabilitySpec, ContentBlock, ContractError, LogicalCallId,
+    MAX_SESSION_NOTE_BODY_BYTES, MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId,
+    ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter, SdkError,
     Tool, ToolExecutionContext,
 };
 use oms_tool_interact::{
-    AskTool, InteractPackRouter, NOTES_TOOL_ID, NotesOp, NotesTool, NotesToolDetails,
-    REDACTED_MARKER, TextRedactor, TodoTool, render_session_notes_markdown,
-    session_notes_file_name,
+    AskTool, ConfinedFileNotesBackend, InMemoryNotesBackend, InteractError, InteractPackRouter,
+    NOTES_TOOL_ID, NotesOp, NotesTool, NotesToolDetails, REDACTED_MARKER, SessionNotesBackend,
+    TextRedactor, TodoTool, render_session_notes_markdown, session_notes_file_name,
 };
 use serde_json::json;
 
@@ -751,4 +753,277 @@ async fn notes_redacts_multibyte_utf8_assignments_and_non_authorization_bearer_b
     assert!(markdown.contains("password=[REDACTED]"));
     assert!(markdown.contains("X-Auth-Token: [REDACTED]"));
     assert!(markdown.contains("token=[REDACTED]"));
+}
+
+#[tokio::test]
+async fn notes_rejects_control_only_bodies_and_bidi_or_c1_note_ids_fail_closed() {
+    let tool = NotesTool::in_memory();
+    let session = SessionId::new(125);
+
+    // ANSI, OSC, APC, C1, and bidi-only blank bodies must be rejected fail-closed.
+    for blank_control_body in [
+        "\x1b[31m   \x1b[0m",
+        "\x1b]0;spoofed title\x07   ",
+        "\x1b_apc;payload\x1b\\",
+        "\u{009B}31m   \u{009B}0m",
+        "\u{202E}\u{2066}\t\n\u{2069}",
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(
+                    NOTES_TOOL_ID,
+                    session,
+                    json!({
+                        "op": "add",
+                        "id": "valid-id",
+                        "body": blank_control_body
+                    }),
+                ),
+                make_context(),
+            )
+            .await
+            .expect_err("control-only blank note body must fail closed");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(_)),
+            "expected InvalidArgument for control-only body {blank_control_body:?}, got {err:?}"
+        );
+    }
+
+    // Bidi overrides/isolates and C1 controls in SessionNoteId must fail closed across ops.
+    for bad_id in [
+        "note-\u{202E}spoof",
+        "note-\u{2066}rtl\u{2069}",
+        "note-\u{009B}31m",
+        "note-\u{009D}0;title\u{009C}",
+        "note-\u{0085}nel",
+        "\u{202E}",
+    ] {
+        for args in [
+            json!({ "op": "add", "id": bad_id, "body": "Valid body" }),
+            json!({ "op": "list", "id": bad_id }),
+            json!({ "op": "pin", "id": bad_id }),
+            json!({ "op": "remove", "id": bad_id }),
+        ] {
+            let err = tool
+                .execute(
+                    make_invocation(NOTES_TOOL_ID, session, args),
+                    make_context(),
+                )
+                .await
+                .expect_err("bidi/C1 note id must fail closed");
+            assert!(
+                matches!(err, SdkError::InvalidArgument(_)),
+                "expected InvalidArgument for id {bad_id:?}, got {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(!rendered.contains('\u{202E}'));
+            assert!(!rendered.contains('\u{009B}'));
+        }
+    }
+
+    assert_eq!(
+        tool.list_notes(session).await.unwrap(),
+        Vec::<SessionNote>::new()
+    );
+
+    // Direct store upsert and confined file load also fail closed on forged notes.
+    let mem_backend = InMemoryNotesBackend::new();
+    let control_body_note = SessionNote::new(
+        SessionNoteId::new("direct-id").unwrap(),
+        "\x1b[31m   \x1b[0m",
+        10,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        mem_backend.upsert_note(session, control_body_note).await,
+        Err(InteractError::InvalidInput {
+            field: "session_note.body",
+            ..
+        })
+    ));
+
+    let bidi_id_note = SessionNote::new(
+        SessionNoteId::new("bad-\u{202E}id").unwrap(),
+        "Valid body",
+        10,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        mem_backend.upsert_note(session, bidi_id_note).await,
+        Err(InteractError::InvalidInput {
+            field: "session_note.id",
+            ..
+        })
+    ));
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let file_path = temp.path().join(session_notes_file_name(session));
+    std::fs::write(
+        &file_path,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "session_id": session.as_u64(),
+            "notes": [{
+                "id": "tampered-\u{009B}31m",
+                "body": "Valid body",
+                "created_at_ms": 1,
+                "pinned": false
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let file_backend = ConfinedFileNotesBackend::open(temp.path()).unwrap();
+    assert!(matches!(
+        file_backend.list_notes(session).await,
+        Err(InteractError::InvalidInput {
+            field: "session_note.id",
+            ..
+        })
+    ));
+}
+
+struct LegacyUnsanitizedBackend {
+    notes: Vec<SessionNote>,
+}
+
+#[async_trait]
+impl SessionNotesBackend for LegacyUnsanitizedBackend {
+    async fn upsert_note(
+        &self,
+        _session_id: SessionId,
+        note: SessionNote,
+    ) -> Result<SessionNote, InteractError> {
+        Ok(note)
+    }
+
+    async fn list_notes(&self, _session_id: SessionId) -> Result<Vec<SessionNote>, InteractError> {
+        Ok(self.notes.clone())
+    }
+
+    async fn set_pinned(
+        &self,
+        _session_id: SessionId,
+        note_id: &SessionNoteId,
+        _pinned: bool,
+    ) -> Result<SessionNote, InteractError> {
+        Err(InteractError::NotFound {
+            entity: "session_note",
+            id: note_id.to_string(),
+        })
+    }
+
+    async fn remove_note(
+        &self,
+        _session_id: SessionId,
+        _note_id: &SessionNoteId,
+    ) -> Result<bool, InteractError> {
+        Ok(false)
+    }
+
+    async fn clear_notes(
+        &self,
+        _session_id: SessionId,
+        _preserve_pinned: bool,
+    ) -> Result<usize, InteractError> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn notes_sanitizes_terminal_controls_in_tool_output_and_compaction_markdown() {
+    let tool = NotesTool::in_memory();
+    let session = SessionId::new(126);
+
+    let add_out = tool
+        .execute(
+            make_invocation(
+                NOTES_TOOL_ID,
+                session,
+                json!({
+                    "op": "add",
+                    "id": "release-note",
+                    "body": "Keep \x1b[31mbold\x1b[0m\x1b]0;spoof\x07\u{202E} safe\nLine \u{009B}32mtwo\u{2066}",
+                    "pinned": true
+                }),
+            ),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    let list_out = tool
+        .execute(
+            make_invocation(NOTES_TOOL_ID, session, json!({ "op": "list" })),
+            make_context(),
+        )
+        .await
+        .unwrap();
+
+    let compaction_md = tool
+        .render_compaction_markdown(session)
+        .await
+        .unwrap()
+        .expect("compaction markdown must be present");
+
+    for rendered in [
+        match add_out.content_blocks.first() {
+            Some(ContentBlock::Text { text }) => text.as_str(),
+            other => panic!("expected text block, got {other:?}"),
+        },
+        match list_out.content_blocks.first() {
+            Some(ContentBlock::Text { text }) => text.as_str(),
+            other => panic!("expected text block, got {other:?}"),
+        },
+        compaction_md.as_str(),
+    ] {
+        assert!(!rendered.contains('\x1b'), "leaked ESC: {rendered:?}");
+        assert!(!rendered.contains('\x07'), "leaked BEL: {rendered:?}");
+        assert!(
+            !rendered.contains('\u{009B}'),
+            "leaked C1 CSI: {rendered:?}"
+        );
+        assert!(!rendered.contains('\u{202E}'), "leaked RLO: {rendered:?}");
+        assert!(!rendered.contains('\u{2066}'), "leaked LRI: {rendered:?}");
+        assert!(
+            rendered.contains("- (release-note) [pinned]: Keep bold safe\nLine two"),
+            "unexpected sanitized rendering: {rendered:?}"
+        );
+    }
+
+    // Direct render_session_notes_markdown and legacy backend reads must sanitize bidi/C1 IDs too.
+    let legacy_note = SessionNote::new(
+        SessionNoteId::new("legacy-\u{202E}id\u{009B}31m").unwrap(),
+        "Body \x1b]52;c;eA==\x07\u{202E}text",
+        42,
+        false,
+    )
+    .unwrap();
+    let direct_md = render_session_notes_markdown(std::slice::from_ref(&legacy_note)).unwrap();
+    assert_eq!(direct_md, "# Session Notes\n- (legacy-id): Body text\n");
+
+    let legacy_control_only_body = SessionNote::new(
+        SessionNoteId::new("\u{202E}").unwrap(),
+        "\x1b[31m   \x1b[0m",
+        43,
+        false,
+    )
+    .unwrap();
+    let legacy_tool = NotesTool::new(Arc::new(LegacyUnsanitizedBackend {
+        notes: vec![legacy_note, legacy_control_only_body],
+    }));
+    let legacy_notes = legacy_tool.list_notes(session).await.unwrap();
+    assert_eq!(legacy_notes[0].id.as_str(), "legacy-id");
+    assert_eq!(legacy_notes[1].id.as_str(), REDACTED_MARKER);
+    assert_eq!(legacy_notes[1].body, REDACTED_MARKER);
+    let legacy_md = legacy_tool
+        .render_compaction_markdown(session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!legacy_md.contains('\x1b'));
+    assert!(!legacy_md.contains('\u{202E}'));
+    assert!(!legacy_md.contains('\u{009B}'));
 }

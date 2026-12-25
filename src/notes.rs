@@ -14,7 +14,10 @@ use oms_contracts::{
     MAX_SESSION_NOTE_BODY_BYTES, MAX_SESSION_NOTES, MountMode, SchedulingClass, SessionId,
     SessionNote, SessionNoteId, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{Clock, SdkError, SystemClock, Tool, ToolExecutionContext};
+use oms_sdk::{
+    Clock, SdkError, SystemClock, Tool, ToolExecutionContext, is_bidi_control,
+    sanitize_terminal_text,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -25,7 +28,7 @@ pub use self::store::{
 use crate::{
     authorize_session_capabilities,
     error::InteractError,
-    redaction::{REDACTED_MARKER, TextRedactor, truncate_utf8_bytes},
+    redaction::{REDACTED_MARKER, TextRedactor, sanitize_single_line, truncate_utf8_bytes},
 };
 
 /// Canonical OMS tool identifier for [`NotesTool`].
@@ -198,9 +201,11 @@ impl NotesTool {
         match input {
             NotesInput::Add { id, body, pinned } => {
                 let now_ms = self.clock.now_unix_ms();
+                validate_note_id_terminal_safe(&id)?;
                 // Validate raw contract bounds BEFORE redacting so oversized inputs fail closed
                 // instead of being silently truncated.
                 let unredacted = SessionNote::new(id, body, now_ms, pinned)?;
+                validate_note_body_terminal_non_blank(&unredacted.body)?;
                 let safe_note = self.redact_note(&unredacted)?;
                 let saved = self.backend.upsert_note(session_id, safe_note).await?;
                 let notes = self.list_notes(session_id).await?;
@@ -215,6 +220,7 @@ impl NotesTool {
             NotesInput::List { id, pinned_only } => {
                 let mut notes = self.list_notes(session_id).await?;
                 if let Some(target_id) = id {
+                    validate_note_id_terminal_safe(&target_id)?;
                     let safe_target = self.redact_note_id(&target_id)?;
                     let matched: Vec<SessionNote> = notes
                         .into_iter()
@@ -240,6 +246,7 @@ impl NotesTool {
                 ))
             }
             NotesInput::Pin { id, pinned } => {
+                validate_note_id_terminal_safe(&id)?;
                 let safe_id = self.redact_note_id(&id)?;
                 let updated = match self.backend.set_pinned(session_id, &safe_id, pinned).await {
                     Ok(note) => note,
@@ -274,6 +281,7 @@ impl NotesTool {
                 ))
             }
             NotesInput::Remove { id } => {
+                validate_note_id_terminal_safe(&id)?;
                 let safe_id = self.redact_note_id(&id)?;
                 let mut removed = self.backend.remove_note(session_id, &safe_id).await?;
                 if !removed && safe_id != id {
@@ -313,12 +321,13 @@ impl NotesTool {
 
     fn redact_note_id(&self, id: &SessionNoteId) -> Result<SessionNoteId, InteractError> {
         let raw_id = self.redactor.redact(id.as_str());
-        let trimmed = raw_id.trim();
-        let bounded = truncate_utf8_bytes(trimmed, MAX_BOUNDED_ID_LEN);
-        let safe = if bounded.trim().is_empty() {
+        let sanitized = sanitize_single_line(&raw_id);
+        let bounded = truncate_utf8_bytes(&sanitized, MAX_BOUNDED_ID_LEN);
+        let trimmed = bounded.trim();
+        let safe = if trimmed.is_empty() {
             REDACTED_MARKER.to_owned()
         } else {
-            bounded.trim().to_owned()
+            trimmed.to_owned()
         };
         Ok(SessionNoteId::new(safe)?)
     }
@@ -327,7 +336,7 @@ impl NotesTool {
         let safe_id = self.redact_note_id(&note.id)?;
         let raw_body = self.redactor.redact(&note.body);
         let bounded_body = truncate_utf8_bytes(&raw_body, MAX_SESSION_NOTE_BODY_BYTES);
-        let safe_body = if bounded_body.trim().is_empty() {
+        let safe_body = if sanitize_terminal_text(&bounded_body).trim().is_empty() {
             REDACTED_MARKER.to_owned()
         } else {
             bounded_body
@@ -440,6 +449,9 @@ impl Tool for NotesTool {
 
 /// Render a slice of [`SessionNote`] records as a deterministic compaction-surviving markdown
 /// block (`None` when `notes` is empty).
+///
+/// Strips terminal control sequences and Unicode bidi overrides from note identifiers and bodies
+/// (`R16`) so untrusted note content can never inject terminal escapes into output or prompts.
 pub fn render_session_notes_markdown(notes: &[SessionNote]) -> Option<String> {
     if notes.is_empty() {
         return None;
@@ -447,11 +459,45 @@ pub fn render_session_notes_markdown(notes: &[SessionNote]) -> Option<String> {
     let mut rendered = String::from("# Session Notes\n");
     for note in notes {
         let pin_tag = if note.pinned { " [pinned]" } else { "" };
-        if writeln!(rendered, "- ({}){pin_tag}: {}", note.id.as_str(), note.body).is_err() {
+        let clean_id = sanitize_single_line(note.id.as_str());
+        let display_id = if clean_id.is_empty() {
+            REDACTED_MARKER
+        } else {
+            clean_id.as_str()
+        };
+        let clean_body = sanitize_terminal_text(&note.body);
+        if writeln!(rendered, "- ({display_id}){pin_tag}: {clean_body}").is_err() {
             return None;
         }
     }
     Some(rendered)
+}
+
+pub(crate) fn validate_note_id_terminal_safe(id: &SessionNoteId) -> Result<(), InteractError> {
+    let raw = id.as_str();
+    if raw.chars().any(|ch| ch.is_control() || is_bidi_control(ch)) {
+        return Err(InteractError::InvalidInput {
+            field: "session_note.id",
+            reason: "note id must not contain terminal control or bidi characters".to_owned(),
+        });
+    }
+    if sanitize_single_line(raw).is_empty() {
+        return Err(InteractError::InvalidInput {
+            field: "session_note.id",
+            reason: "note id must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_note_body_terminal_non_blank(body: &str) -> Result<(), InteractError> {
+    if sanitize_terminal_text(body).trim().is_empty() {
+        return Err(InteractError::InvalidInput {
+            field: "session_note.body",
+            reason: "note body must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// JSON Schema advertised in [`NotesTool`]'s [`oms_contracts::ToolDescriptor`].

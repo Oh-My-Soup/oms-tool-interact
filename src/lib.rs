@@ -1,5 +1,5 @@
 //! `oms-tool-interact` — Opt-in interactive `ask` structured forms, per-session `todo` task
-//! checklists, and compaction-surviving `notes` tools for OMS v2 (`P1-23`, RFC-0001 §4.3–§4.4).
+//! checklists, and compaction-surviving `notes` tools for OMS (RFC-0001 §4.3–§4.4).
 //!
 //! # Security & Engineering Guarantees
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`).
